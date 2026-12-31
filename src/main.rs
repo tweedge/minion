@@ -1,5 +1,7 @@
-// `config`, `github`, `policy`, `prompt`, and `state` are unit-tested here;
-// later steps wire them into the engine.
+// `agent`, `config`, `github`, `policy`, `prompt`, `sandbox`, `state`, and
+// `workspace` are unit-tested here; later steps wire them into the engine.
+#[allow(dead_code)]
+mod agent;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
@@ -9,7 +11,11 @@ mod policy;
 #[allow(dead_code)]
 mod prompt;
 #[allow(dead_code)]
+mod sandbox;
+#[allow(dead_code)]
 mod state;
+#[allow(dead_code)]
+mod workspace;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
