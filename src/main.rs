@@ -1,6 +1,8 @@
-// `config` and `state` are unit-tested here; the engine consumes them in later steps.
+// `config`, `state`, and `github` are unit-tested here; the engine consumes them in later steps.
 #[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
+mod github;
 #[allow(dead_code)]
 mod state;
 
