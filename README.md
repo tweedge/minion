@@ -89,4 +89,4 @@ cargo deny check
 - GitLab, Gitea, or other non-GitHub forges.
 - GitHub App authentication (a token in an environment variable is used instead).
 - Approval reviews and branch-protection bypass.
-- A daemon install script or systemd unit; run the binary under your own service manager (SIGTERM is handled cleanly).
+- A daemon install script; `systemd/minion-maintainer.service` is an example user unit (SIGTERM is handled cleanly).
