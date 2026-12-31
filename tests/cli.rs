@@ -3,6 +3,28 @@ use std::process::{Command, Output};
 
 const MINIMAL_CONFIG: &str = "[github]\nowners = [\"tweedge\"]\n";
 
+/// A valid config whose API endpoint refuses connections immediately, so the
+/// first pass fails at repository resolution without touching the network.
+const UNREACHABLE_CONFIG: &str = r#"poll_interval_secs = 1
+state_dir = "state"
+
+[github]
+token_env = "MINION_TEST_TOKEN"
+api_url = "http://127.0.0.1:1"
+owners = ["tweedge"]
+trusted_authors = ["tweedge"]
+
+[auto_merge]
+enabled = true
+
+[agent]
+enabled = true
+trigger = "ci_failed"
+
+[sandbox]
+backend = "host"
+"#;
+
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_minion-maintainer"))
 }
@@ -21,6 +43,32 @@ fn write_config(dir: &Path, text: &str) -> PathBuf {
     path
 }
 
+fn assert_missing_token(output: &Output, env_name: &str) {
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(output));
+    assert!(stdout(output).is_empty(), "stdout: {}", stdout(output));
+    let err = stderr(output);
+    assert!(err.starts_with("minion-maintainer: "), "stderr: {err}");
+    let expected = format!("environment variable {env_name} is not set or empty");
+    assert!(err.contains(&expected), "stderr: {err}");
+}
+
+fn assert_repository_resolution_failed(output: &Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        stdout(output),
+        stderr(output)
+    );
+    assert!(stdout(output).is_empty(), "stdout: {}", stdout(output));
+    let err = stderr(output);
+    assert!(err.starts_with("minion-maintainer: "), "stderr: {err}");
+    assert!(
+        err.contains("failed to resolve repositories"),
+        "stderr: {err}"
+    );
+}
+
 #[test]
 fn help_exits_zero_and_prints_usage() {
     let output = bin().arg("--help").output().unwrap();
@@ -30,6 +78,9 @@ fn help_exits_zero_and_prints_usage() {
     assert!(out.contains("--config PATH"), "stdout: {out}");
     assert!(out.contains("--once"), "stdout: {out}");
     assert!(out.contains("--dry-run"), "stdout: {out}");
+    assert!(out.contains("no merges"), "stdout: {out}");
+    assert!(out.contains("no agent runs"), "stdout: {out}");
+    assert!(out.contains("no state"), "stdout: {out}");
     assert!(stderr(&output).is_empty());
 }
 
@@ -129,27 +180,72 @@ fn invalid_config_exits_two_with_error_prefix() {
 }
 
 #[test]
-fn valid_minimal_config_with_config_before_run_exits_zero() {
+fn run_once_with_missing_token_exits_two_naming_the_env_var() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), MINIMAL_CONFIG);
+    let path = write_config(
+        dir.path(),
+        &format!("state_dir = \"state\"\n{MINIMAL_CONFIG}token_env = \"MINION_TEST_TOKEN\"\n"),
+    );
 
     let output = bin()
         .arg("--config")
         .arg(&path)
         .arg("run")
         .arg("--once")
+        .env_remove("MINION_TEST_TOKEN")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let out = stdout(&output);
-    assert!(out.contains("not implemented yet"), "stdout: {out}");
-    assert!(stderr(&output).is_empty());
+    assert_missing_token(&output, "MINION_TEST_TOKEN");
+    // The token is read before startup creates the state directory.
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn run_once_with_empty_or_blank_token_exits_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &format!("{MINIMAL_CONFIG}token_env = \"MINION_TEST_TOKEN\"\n"),
+    );
+
+    for value in ["", "   "] {
+        let output = bin()
+            .arg("--config")
+            .arg(&path)
+            .arg("run")
+            .arg("--once")
+            .env("MINION_TEST_TOKEN", value)
+            .output()
+            .unwrap();
+        assert_missing_token(&output, "MINION_TEST_TOKEN");
+    }
+}
+
+#[test]
+fn dry_run_once_with_unreachable_api_exits_one_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), UNREACHABLE_CONFIG);
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--dry-run")
+        .arg("--once")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert_repository_resolution_failed(&output);
+    // Dry-run startup leaves state and workspace artifacts alone.
+    assert!(!dir.path().join("state/state.json").exists());
+    assert!(!dir.path().join("state/work").exists());
 }
 
 #[test]
 fn config_after_run_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), MINIMAL_CONFIG);
+    let path = write_config(dir.path(), UNREACHABLE_CONFIG);
 
     let output = bin()
         .arg("run")
@@ -157,12 +253,11 @@ fn config_after_run_is_accepted() {
         .arg(&path)
         .arg("--once")
         .arg("--dry-run")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("GITHUB_TOKEN")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let out = stdout(&output);
-    assert!(out.contains("not implemented yet"), "stdout: {out}");
-    assert!(stderr(&output).is_empty());
+    assert_repository_resolution_failed(&output);
 }
 
 #[test]
@@ -177,9 +272,11 @@ fn default_config_path_uses_xdg_config_home() {
         .arg("--once")
         .env("XDG_CONFIG_HOME", dir.path())
         .env_remove("HOME")
+        .env_remove("GITHUB_TOKEN")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    // Reaching the token check proves the config was loaded from XDG_CONFIG_HOME.
+    assert_missing_token(&output, "GITHUB_TOKEN");
 }
 
 #[test]
@@ -194,9 +291,10 @@ fn default_config_path_falls_back_to_home() {
         .arg("--once")
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", dir.path())
+        .env_remove("GITHUB_TOKEN")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_missing_token(&output, "GITHUB_TOKEN");
 }
 
 #[test]
@@ -213,4 +311,147 @@ fn missing_config_path_environment_exits_two() {
     assert!(err.starts_with("minion-maintainer: "), "stderr: {err}");
     assert!(err.contains("XDG_CONFIG_HOME"), "stderr: {err}");
     assert!(err.contains("HOME"), "stderr: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_loop_logs_pass_errors_and_stops_cleanly_on_signal() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    for signal in ["TERM", "INT"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), UNREACHABLE_CONFIG);
+
+        let mut child = bin()
+            .arg("run")
+            .arg("--config")
+            .arg(&path)
+            .arg("--dry-run")
+            .env("MINION_TEST_TOKEN", "test-token")
+            .env_remove("GITHUB_TOKEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stderr_pipe = BufReader::new(child.stderr.take().unwrap());
+        let mut first_error = String::new();
+        stderr_pipe.read_line(&mut first_error).unwrap();
+        assert!(
+            first_error.contains("minion-maintainer: failed to resolve repositories"),
+            "{signal}: {first_error}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{signal}: a pass error must not end the polling loop"
+        );
+
+        let kill_status = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(kill_status.success(), "{signal}: kill failed");
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{signal}: stdout={} stderr={}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        assert!(
+            out.contains("minion-maintainer: stopped"),
+            "{signal}: {out}"
+        );
+
+        let mut rest = String::new();
+        stderr_pipe.read_to_string(&mut rest).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_during_a_pass_stops_cleanly_after_the_pass() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        accepted_tx.send(()).unwrap();
+        // Hold the request open until the test says to drop it.
+        let _ = release_rx.recv();
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &UNREACHABLE_CONFIG.replace("http://127.0.0.1:1", &url),
+    );
+
+    let child = bin()
+        .arg("run")
+        .arg("--config")
+        .arg(&path)
+        .arg("--dry-run")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("GITHUB_TOKEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    accepted_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let kill_status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+    // Let the pass finish; the already-delivered SIGTERM must end the loop
+    // instead of sleeping for poll_interval_secs or starting another pass.
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stdout(&output).contains("minion-maintainer: stopped"),
+        "stdout={}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("minion-maintainer: failed to resolve repositories"),
+        "stderr={err}"
+    );
+}
+
+#[test]
+fn example_config_loads() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let cfg = minion_maintainer::config::Config::load(&path)
+        .unwrap_or_else(|err| panic!("example config should load: {err:#}"));
+    assert_eq!(cfg.github.owners, vec!["your-github-username".to_string()]);
 }

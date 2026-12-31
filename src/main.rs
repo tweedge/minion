@@ -1,7 +1,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::bail;
 
 use minion_maintainer::config::{self, Config};
+use minion_maintainer::engine::Engine;
+use minion_maintainer::github::Github;
+use minion_maintainer::sandbox::Sandbox;
+use minion_maintainer::state::StateStore;
 
 const USAGE: &str = "\
 Usage: minion-maintainer [--config PATH] run [--once] [--dry-run]
@@ -16,7 +23,8 @@ Options:
                   (default: $XDG_CONFIG_HOME/minion-maintainer/config.toml,
                   or $HOME/.config/minion-maintainer/config.toml)
   --once          Run a single pass and exit
-  --dry-run       Show what would happen without merging, running the agent, or writing state
+  --dry-run       List what would happen: no merges, no agent runs, no state
+                  writes, and no workspace creation or sweeping
   --help          Show this help and exit
   --version       Show the version and exit
 ";
@@ -78,7 +86,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     })
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(Cli::Help) => {
@@ -93,7 +102,7 @@ fn main() -> ExitCode {
             config,
             once,
             dry_run,
-        }) => run(config, once, dry_run),
+        }) => run(config, once, dry_run).await,
         Err(message) => {
             eprintln!("minion-maintainer: {message}");
             eprint!("{USAGE}");
@@ -102,32 +111,144 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config_path: Option<PathBuf>, once: bool, dry_run: bool) -> ExitCode {
-    // Parsed now; the engine consumes these when it is wired in.
-    let _ = (once, dry_run);
+#[allow(deprecated)]
+fn install_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
+fn read_token(name: &str) -> anyhow::Result<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => bail!("environment variable {name} is not set or empty"),
+    }
+}
+
+/// The container sandbox only sees `agent.env` names, and never the variable
+/// holding the GitHub token, even when it is listed there.
+fn sandbox_env_allowlist(env: &[String], token_env: &str) -> Vec<String> {
+    env.iter()
+        .filter(|name| name.as_str() != token_env)
+        .cloned()
+        .collect()
+}
+
+fn build_engine(config_path: Option<PathBuf>, dry_run: bool) -> anyhow::Result<(Engine, Duration)> {
     let path = match config_path {
         Some(path) => path,
-        None => match config::default_config_path() {
-            Ok(path) => path,
-            Err(err) => {
-                eprintln!("minion-maintainer: {err:#}");
-                return ExitCode::from(2);
-            }
-        },
+        None => config::default_config_path()?,
     };
+    let cfg = Config::load(&path)?;
+    let token = read_token(&cfg.github.token_env)?;
+    let state = StateStore::open(&cfg.resolved_state_dir())?;
+    let allowlist = sandbox_env_allowlist(&cfg.agent.env, &cfg.github.token_env);
+    let sandbox = Sandbox::new(&cfg.sandbox, &allowlist)?;
+    let gh = Github::new(&cfg.github.api_url, token.clone())?;
+    let poll_interval = Duration::from_secs(cfg.poll_interval_secs);
+    let engine = Engine::new(cfg, gh, state, sandbox, token, dry_run);
+    Ok((engine, poll_interval))
+}
 
-    match Config::load(&path) {
-        Ok(_config) => {
-            println!(
-                "configuration loaded from {}; engine not implemented yet",
-                path.display()
-            );
-            ExitCode::SUCCESS
-        }
+async fn run(config_path: Option<PathBuf>, once: bool, dry_run: bool) -> ExitCode {
+    install_rustls_provider();
+
+    let (mut engine, poll_interval) = match build_engine(config_path, dry_run) {
+        Ok(built) => built,
         Err(err) => {
             eprintln!("minion-maintainer: {err:#}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+
+    if once {
+        return match engine.run_once().await {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("minion-maintainer: {err:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let mut shutdown = match Shutdown::new() {
+        Ok(shutdown) => shutdown,
+        Err(err) => {
+            eprintln!("minion-maintainer: failed to set up signal handling: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    loop {
+        if let Err(err) = engine.run_once().await {
+            eprintln!("minion-maintainer: {err:#}");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(poll_interval) => {}
+            _ = shutdown.wait() => break,
+        }
+    }
+
+    println!("minion-maintainer: stopped");
+    ExitCode::SUCCESS
+}
+
+/// Waits for SIGINT (Ctrl-C) or SIGTERM. On unix both listeners are installed
+/// when this is created, before the first pass, so a stop signal that arrives
+/// during a pass is handled cleanly as soon as the pass finishes, and
+/// `systemctl stop` exits with 0.
+struct Shutdown {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl Shutdown {
+    fn new() -> std::io::Result<Shutdown> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Shutdown {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Shutdown {})
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => {}
+                _ = self.terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_env_allowlist_never_includes_the_token_variable() {
+        let env = vec![
+            "ANTHROPIC_API_KEY".to_string(),
+            "GITHUB_TOKEN".to_string(),
+            "EXTRA".to_string(),
+        ];
+        assert_eq!(
+            sandbox_env_allowlist(&env, "GITHUB_TOKEN"),
+            vec!["ANTHROPIC_API_KEY".to_string(), "EXTRA".to_string()]
+        );
+        assert!(sandbox_env_allowlist(&env, "OTHER_TOKEN").contains(&"GITHUB_TOKEN".to_string()));
+        assert!(sandbox_env_allowlist(&[], "GITHUB_TOKEN").is_empty());
     }
 }

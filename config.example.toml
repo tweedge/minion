@@ -1,0 +1,127 @@
+# Example configuration for minion-maintainer.
+#
+# Copy this file to `$XDG_CONFIG_HOME/minion-maintainer/config.toml` (usually
+# `~/.config/minion-maintainer/config.toml`), or pass it with `--config PATH`.
+# Every key below is valid; uncomment or edit the values for your setup.
+# Unknown keys are rejected.
+#
+# Relative paths (`state_dir`, `agent.instructions_file`) resolve relative to
+# this file's directory. A leading `~/` expands to `$HOME`.
+
+# Seconds to wait between passes when running in the polling loop (default: 300).
+poll_interval_secs = 300
+
+# Directory for `state.json` and the throwaway `work/` clones (default:
+# `$XDG_STATE_HOME/minion-maintainer`, falling back to
+# `$HOME/.local/state/minion-maintainer`).
+# state_dir = "state"
+
+[github]
+# Name of the environment variable holding the GitHub token (default: GITHUB_TOKEN).
+# The token is required on startup; missing or empty is an error.
+token_env = "GITHUB_TOKEN"
+
+# GitHub REST/GraphQL API base URL (default: https://api.github.com).
+# For GitHub Enterprise Server use e.g. "https://ghe.example/api/v3".
+api_url = "https://api.github.com"
+
+# Base URL used to build clone/push remotes: `{git_base_url}/{owner}/{name}.git`
+# (default: https://github.com).
+git_base_url = "https://github.com"
+
+# Every non-fork, non-archived repository owned by these users/orgs is watched.
+# At least one of `owners` or `repositories` must be set. Replace the
+# placeholder with your GitHub username or organization.
+owners = ["your-github-username"]
+
+# Explicit "owner/name" repositories, added to the set resolved from `owners`.
+repositories = []
+
+# Exact "owner/name" entries (case-insensitive) removed from the resolved set.
+exclude_repositories = []
+
+# When true, fork repositories owned by `owners` are kept (default: false).
+include_forks = false
+
+# Only pull requests from these authors are ever considered. Matching is
+# case-insensitive and a trailing "[bot]" is ignored, so "dependabot[bot]"
+# matches GitHub's GraphQL login "dependabot". Everyone else is skipped.
+trusted_authors = ["dependabot[bot]", "renovate[bot]"]
+
+[auto_merge]
+# Merge pull requests that are completely green and low-risk (default: false).
+enabled = false
+
+# Authors eligible for auto-merge (empty means use github.trusted_authors).
+authors = []
+
+# When true, every check run/status on the head commit must have passed and
+# at least one must exist; when false, checks are not required to merge
+# (default: true).
+require_all_checks = true
+
+# Maximum changed files allowed for auto-merge; 0 means no limit (default: 0).
+max_changed_files = 0
+
+# Merge method: "merge", "squash", or "rebase" (default: "squash").
+merge_method = "squash"
+
+[agent]
+# Run a coding agent on pull requests that need work (default: false).
+enabled = false
+
+# When to run the agent: "ci_failed" runs only when checks failed, there are
+# merge conflicts, or the branch is behind; "all" runs for every eligible
+# trusted non-fork pull request with no pending checks (default: "ci_failed").
+trigger = "ci_failed"
+
+# Agent argv. A "{prompt}" token is replaced with the prompt; if no token
+# equals "{prompt}", the prompt is sent on the agent's stdin.
+command = ["opencode", "run", "--auto", "{prompt}"]
+
+# Host environment variables forwarded into the sandbox by name only. The
+# GitHub token is never forwarded, even if its name is listed here.
+env = ["ANTHROPIC_API_KEY"]
+
+# Inline extra instructions for the agent. Do not set together with
+# `instructions_file`.
+# instructions = "Run the project's test suite before committing."
+
+# File containing extra instructions for the agent (relative to this config
+# file unless absolute). Must exist when set. Do not set together with
+# `instructions`.
+# instructions_file = "agent.md"
+
+# Maximum agent attempts per pull request and head commit (default: 2).
+max_attempts = 2
+
+# Timeout in seconds for each agent run and verification command (default: 1800).
+timeout_secs = 1800
+
+# argv run in the sandbox after the agent exits successfully; it must exit 0
+# for the attempt to count. Empty skips verification (default: []).
+# Example: verify_command = ["cargo", "test", "--locked"]
+verify_command = []
+
+[sandbox]
+# Where the agent and verification commands run (default: "host"):
+#   "host"      - directly on the host; only for trusted agents
+#   "container" - podman or docker; requires `image`
+#   "custom"    - a wrapper command prepended to every command; requires `command`
+backend = "host"
+
+# Container image for backend = "container". It must contain git and the
+# agent CLI/toolchain. The repository is bind-mounted at /work.
+# image = "ubuntu:24.04"
+
+# Container runtime for backend = "container": "docker" or "podman".
+# Unset tries `podman --version` and then `docker --version`.
+# runtime = "podman"
+
+# Extra arguments inserted before the image in `runtime run`.
+# extra_args = ["--network", "none"]
+
+# Wrapper argv for backend = "custom", prepended to every command. Every
+# "{workdir}" occurrence is replaced with the workspace path. For example a
+# microVM/VM wrapper such as lima, colima, apple container, or qemu.
+# command = ["lima", "wrapper", "run", "--workdir", "{workdir}", "--"]
