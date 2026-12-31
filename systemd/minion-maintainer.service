@@ -1,0 +1,18 @@
+[Unit]
+Description=minion-maintainer pull request helper
+Documentation=https://github.com/tweedge/minion-maintainer
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/minion-maintainer run
+Restart=on-failure
+RestartSec=30s
+# The token is read from the environment variable named by github.token_env
+# (default GITHUB_TOKEN). Put it in a user-only EnvironmentFile and point
+# this unit at it with: systemctl --user edit minion-maintainer
+#   [Service]
+#   EnvironmentFile=%h/.config/minion-maintainer/env
+EnvironmentFile=-%h/.config/minion-maintainer/env
+
+[Install]
+WantedBy=default.target
