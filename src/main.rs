@@ -1,26 +1,7 @@
-// `agent`, `config`, `github`, `policy`, `prompt`, `sandbox`, `state`, and
-// `workspace` are unit-tested here; later steps wire them into the engine.
-#[allow(dead_code)]
-mod agent;
-#[allow(dead_code)]
-mod config;
-#[allow(dead_code)]
-mod github;
-#[allow(dead_code)]
-mod policy;
-#[allow(dead_code)]
-mod prompt;
-#[allow(dead_code)]
-mod sandbox;
-#[allow(dead_code)]
-mod state;
-#[allow(dead_code)]
-mod workspace;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use config::Config;
+use minion_maintainer::config::{self, Config};
 
 const USAGE: &str = "\
 Usage: minion-maintainer [--config PATH] run [--once] [--dry-run]
