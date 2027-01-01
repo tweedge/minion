@@ -453,6 +453,7 @@ struct ConfigSpec {
     agent_command: Vec<String>,
     agent_model: Option<&'static str>,
     agent_api_url: Option<String>,
+    agent_max_cost_usd: Option<f64>,
     verify_command: Vec<String>,
     max_attempts: u32,
 }
@@ -472,6 +473,7 @@ impl Default for ConfigSpec {
             ]),
             agent_model: None,
             agent_api_url: None,
+            agent_max_cost_usd: None,
             verify_command: Vec::new(),
             max_attempts: 2,
         }
@@ -488,6 +490,9 @@ fn load_config(dir: &Path, api_url: &str, git_base_url: &str, spec: &ConfigSpec)
     }
     if let Some(model_api_url) = &spec.agent_api_url {
         agent_extra.push_str(&format!("api_url = \"{model_api_url}\"\n"));
+    }
+    if let Some(max_cost) = spec.agent_max_cost_usd {
+        agent_extra.push_str(&format!("max_cost_usd = {max_cost}\n"));
     }
     if !spec.verify_command.is_empty() {
         let verify = serde_json::to_string(&spec.verify_command).unwrap();
@@ -1466,6 +1471,8 @@ async fn sweep_failure_does_not_abort_the_pass() {
 
 // Host-mode agent end to end: the model calls bash to edit and commit, the
 // host executes it in the sandbox, verifies, pushes, and records success.
+// The tool command also asserts that the transcript file already exists
+// inside .git/minion before the call and does not dirty the working tree.
 #[tokio::test]
 async fn host_agent_fixes_failed_pr_end_to_end() {
     let fx = Fixture::new().await;
@@ -1476,7 +1483,7 @@ async fn host_agent_fixes_failed_pr_end_to_end() {
             model_tool_call_reply(
                 "call-1",
                 "bash",
-                r#"{"command":"echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+                r#"{"command":"test -f .git/minion/transcript.json && test -z \"$(git status --porcelain)\" && echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
             ),
         ),
         (200, "OK", model_text_reply("done")),
@@ -1575,6 +1582,51 @@ async fn host_agent_model_error_escalates_after_max_attempts() {
     let last_error = record.last_error.unwrap_or_default();
     assert!(last_error.contains("host agent failed"), "{last_error}");
     assert!(last_error.contains("model request failed"), "{last_error}");
+    assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
+    assert_eq!(model.requests().len(), 2, "one request per attempt");
+    assert_eq!(fx.git.bare_head(), fx.git.head_oid);
+    assert_eq!(fx.work_dir_entries(), 0);
+}
+
+// A host-mode attempt over the configured cost cap fails before running its
+// tool calls and is retried with feedback, then escalated.
+#[tokio::test]
+async fn host_agent_cost_limit_escalates_with_cost_error() {
+    let fx = Fixture::new().await;
+    let mut reply = model_tool_call_reply("call-1", "bash", r#"{"command":"touch ran.txt"}"#);
+    reply["usage"]["cost"] = json!(0.05);
+    let model = MockModelServer::start(vec![(200, "OK", reply.clone()), (200, "OK", reply)]).await;
+    fx.mock.set_prs(
+        "owner/repo",
+        vec![pr_node(
+            7,
+            BRANCH,
+            &fx.git.head_oid,
+            "UNSTABLE",
+            &[failed_check("test")],
+        )],
+    );
+    let spec = ConfigSpec {
+        agent: true,
+        agent_mode: "host",
+        agent_model: Some("test/model"),
+        agent_api_url: Some(model.url.clone()),
+        agent_max_cost_usd: Some(0.01),
+        max_attempts: 2,
+        ..ConfigSpec::default()
+    };
+    let mut engine = fx.engine(&spec, false);
+
+    let summary = engine.run_once().await.unwrap();
+
+    assert_eq!(summary.escalated, 1, "summary: {summary:?}");
+    let record = fx.status_record("owner/repo#7");
+    assert_eq!(record.status, PrStatus::Escalated);
+    assert_eq!(record.attempts, 2);
+    let last_error = record.last_error.unwrap_or_default();
+    assert!(last_error.contains("host agent failed"), "{last_error}");
+    assert!(last_error.contains("cost limit exceeded"), "{last_error}");
+    assert!(last_error.contains("$0.0500 > $0.0100"), "{last_error}");
     assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
     assert_eq!(model.requests().len(), 2, "one request per attempt");
     assert_eq!(fx.git.bare_head(), fx.git.head_oid);
