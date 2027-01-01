@@ -15,7 +15,7 @@ const DEFAULT_HOST_API_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_MAX_TURNS: u32 = 60;
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub poll_interval_secs: u64,
@@ -111,7 +111,7 @@ impl MergeMethod {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub enabled: bool,
@@ -129,6 +129,7 @@ pub struct AgentConfig {
     pub api_url: String,
     pub max_turns: u32,
     pub bash_timeout_secs: u64,
+    pub max_cost_usd: Option<f64>,
 }
 
 impl Default for AgentConfig {
@@ -149,6 +150,7 @@ impl Default for AgentConfig {
             api_url: DEFAULT_HOST_API_URL.to_string(),
             max_turns: DEFAULT_MAX_TURNS,
             bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
+            max_cost_usd: None,
         }
     }
 }
@@ -284,6 +286,12 @@ impl Config {
             self.agent.bash_timeout_secs >= 1,
             "agent.bash_timeout_secs must be at least 1"
         );
+        if let Some(limit) = self.agent.max_cost_usd {
+            ensure!(
+                limit.is_finite() && limit > 0.0,
+                "agent.max_cost_usd must be a finite number greater than 0"
+            );
+        }
 
         match self.sandbox.backend {
             SandboxBackend::Host => {}
@@ -471,6 +479,7 @@ mod tests {
         assert_eq!(config.agent.api_url, "https://openrouter.ai/api/v1");
         assert_eq!(config.agent.max_turns, 60);
         assert_eq!(config.agent.bash_timeout_secs, 120);
+        assert_eq!(config.agent.max_cost_usd, None);
 
         assert_eq!(config.sandbox.backend, SandboxBackend::Host);
         assert_eq!(config.sandbox.image, None);
@@ -522,6 +531,7 @@ api_key_env = "MY_OPENROUTER_KEY"
 api_url = "https://openrouter.example/api/v1"
 max_turns = 12
 bash_timeout_secs = 45
+max_cost_usd = 2.5
 
 [sandbox]
 backend = "container"
@@ -573,6 +583,7 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.agent.api_url, "https://openrouter.example/api/v1");
         assert_eq!(cfg.agent.max_turns, 12);
         assert_eq!(cfg.agent.bash_timeout_secs, 45);
+        assert_eq!(cfg.agent.max_cost_usd, Some(2.5));
 
         assert_eq!(cfg.sandbox.backend, SandboxBackend::Container);
         assert_eq!(cfg.sandbox.image.as_deref(), Some("ubuntu:24.04"));
@@ -729,6 +740,7 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.agent.api_url, "https://openrouter.ai/api/v1");
         assert_eq!(cfg.agent.max_turns, 60);
         assert_eq!(cfg.agent.bash_timeout_secs, 120);
+        assert_eq!(cfg.agent.max_cost_usd, None);
 
         // Host mode does not require agent.command (even an empty list is fine).
         let (_, cfg) = load_ok(&format!(
@@ -772,6 +784,32 @@ extra_args = ["--network", "none"]
         assert!(err.contains("agent.api_key_env"), "{err}");
         let err = load_err(&format!("{MINIMAL}[agent]\napi_url = \" \"\n"));
         assert!(err.contains("agent.api_url"), "{err}");
+    }
+
+    #[test]
+    fn max_cost_usd_must_be_finite_and_positive() {
+        let base =
+            format!("{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n");
+        for bad in ["0", "0.0", "-1", "-0.01"] {
+            let err = load_err(&format!("{base}max_cost_usd = {bad}\n"));
+            assert!(err.contains("agent.max_cost_usd"), "value {bad}: {err}");
+            assert!(err.contains("greater than 0"), "value {bad}: {err}");
+        }
+        for bad in [
+            "max_cost_usd = nan",
+            "max_cost_usd = inf",
+            "max_cost_usd = -inf",
+        ] {
+            let err = load_err(&format!("{base}{bad}\n"));
+            assert!(err.contains("agent.max_cost_usd"), "value {bad}: {err}");
+        }
+        for (good, expected) in [("0.01", 0.01), ("5", 5.0), ("1.25", 1.25)] {
+            let (_, cfg) = load_ok(&format!("{base}max_cost_usd = {good}\n"));
+            assert_eq!(cfg.agent.max_cost_usd, Some(expected));
+        }
+        // Validation applies even when the agent is disabled.
+        let err = load_err(&format!("{MINIMAL}[agent]\nmax_cost_usd = 0\n"));
+        assert!(err.contains("agent.max_cost_usd"), "{err}");
     }
 
     #[test]
