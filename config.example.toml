@@ -86,9 +86,10 @@ mode = "external"
 # Ignored in host mode.
 command = ["opencode", "run", "--auto", "{prompt}"]
 
-# Host environment variables forwarded into the sandbox by name only. The
-# GitHub token is never forwarded, even if its name is listed here, and in
-# host mode the model API key variable is excluded too. Unused in host mode.
+# Host environment variables forwarded into the container sandbox by name only.
+# The GitHub token is never forwarded, even if its name is listed here, and in
+# host mode the model API key variable is excluded too. Does not affect what
+# the host agent's bash tool calls can see in the host/custom backends.
 env = ["ANTHROPIC_API_KEY"]
 
 # Inline extra instructions for the agent. Do not set together with

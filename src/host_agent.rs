@@ -32,7 +32,7 @@ const COMMAND_PREVIEW_CHARS: usize = 80;
 pub const SYSTEM_PROMPT: &str = "\
 You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you.\n\
 \n\
-Tool: bash. Every command runs as `bash -lc` in the repository root, which is the working directory. You can use it for reading, editing, building, testing, and git commands. A command that runs longer than its configured timeout (default 120 seconds, or timeout_s in the call) is killed. Each result shows the command, its combined stdout and stderr (truncated in the middle when very long), and its exit status.\n\
+Tool: bash. Every command runs as `bash -lc` in the repository root, which is the working directory. You can use it for reading, editing, building, testing, and git commands. A command that runs longer than its configured timeout (see the tool description, or pass timeout_s in the call) is killed. Each result shows the command, its combined stdout and stderr (truncated in the middle when very long), and its exit status.\n\
 \n\
 After each turn the framework appends one line with the turn number, token counts for that turn, and cost when known. Make the smallest change that fixes the problem. When done, commit your work on the current branch and leave the working tree clean. Do not push; the host pushes after you finish. Reply without calling a tool to end the attempt, and briefly say what you produced and where.";
 
@@ -58,7 +58,7 @@ pub async fn run_attempt(
         .filter(|model| !model.is_empty())
         .context("agent.model is not configured")?;
     let client = build_client(&cfg.agent.api_url, api_key)?;
-    let tool = bash_tool();
+    let tool = bash_tool(cfg.agent.bash_timeout_secs);
     let deadline = Instant::now() + timeout;
     let mut messages = vec![
         Message::new(Role::System, SYSTEM_PROMPT),
@@ -147,10 +147,12 @@ fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn bash_tool() -> Tool {
+fn bash_tool(default_timeout_secs: u64) -> Tool {
     Tool::new(
         "bash",
-        "Run a bash command (bash -lc) in the repository root. Returns the command's output (stdout and stderr) and exit code. The process is killed after timeout_s seconds (default 120). Use it for reading, editing, building, testing, and git commands.",
+        &format!(
+            "Run a bash command (bash -lc) in the repository root. Returns the command's output (stdout and stderr) and exit code. The process is killed after timeout_s seconds (default {default_timeout_secs}). Use it for reading, editing, building, testing, and git commands."
+        ),
         json!({
             "type": "object",
             "properties": {
@@ -632,9 +634,17 @@ mod tests {
 
     #[test]
     fn bash_tool_schema_names_bash_and_requires_command() {
-        let tool = bash_tool();
+        let tool = bash_tool(120);
         assert_eq!(tool.tool_type, "function");
         assert_eq!(tool.function.name, "bash");
+        assert!(
+            tool.function.description.contains("default 120"),
+            "{tool:?}"
+        );
+        assert!(
+            bash_tool(45).function.description.contains("default 45"),
+            "tool description should use the configured default timeout"
+        );
         assert_eq!(tool.function.parameters["required"], json!(["command"]));
         assert_eq!(
             tool.function.parameters["properties"]["command"]["type"],
