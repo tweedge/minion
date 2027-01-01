@@ -6,6 +6,7 @@
 //! are adopted before the next model call.
 
 use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use openrouter_rs::error::{HttpRequestErrorKind, OpenRouterError};
 use openrouter_rs::types::{
     CompletionsResponse, FinishReason, ResponseUsage, Role, Tool, ToolCall,
 };
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, unlinkat};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -519,7 +521,7 @@ fn status_line(turn: u32, totals: &RunTotals, elapsed: Duration) -> String {
 /// refuses symlinks and other non-regular files: the transcript must never
 /// become a way to read or overwrite host files outside the workspace.
 struct Transcript {
-    path: PathBuf,
+    workdir: PathBuf,
     items: Vec<Message>,
     /// Bytes of the file as last written or loaded, to detect external edits.
     last_written: Vec<u8>,
@@ -541,7 +543,7 @@ struct Transcript {
 impl Transcript {
     fn new(workdir: &Path, items: Vec<Message>) -> Self {
         Self {
-            path: workdir.join(TRANSCRIPT_RELATIVE_PATH),
+            workdir: workdir.to_path_buf(),
             saved_len: items.len(),
             items,
             last_written: Vec::new(),
@@ -633,7 +635,7 @@ impl Transcript {
     /// what this process last wrote. An edit that cannot be read or parsed
     /// keeps the previous transcript and appends a note explaining why.
     fn reload_if_edited(&mut self) -> Result<()> {
-        let raw = match read_transcript_file(&self.path)? {
+        let raw = match read_transcript(&self.workdir) {
             TranscriptFile::Raw(raw) => raw,
             TranscriptFile::Missing => return Ok(()),
             TranscriptFile::Unreadable(reason) => {
@@ -690,130 +692,213 @@ impl Transcript {
     }
 
     /// Serializes the items as a pretty-printed JSON array and writes it
-    /// atomically (temp file then rename), so a concurrent read through bash
-    /// never sees a partial file. Directories and the temp file are checked so
-    /// a symlink planted by the model is refused rather than followed.
+    /// atomically (temp file then rename) relative to opened directory
+    /// descriptors, so a concurrent reader never sees a partial file and a
+    /// symlink swapped into any path component is never followed.
     fn save(&mut self) -> Result<()> {
-        let dir = self
-            .path
-            .parent()
-            .context("transcript path has no parent directory")?;
-        let git_dir = dir
-            .parent()
-            .context("transcript directory has no parent directory")?;
-        ensure_real_directory(git_dir)?;
-        ensure_real_directory(dir)?;
+        let git = open_or_create_git_dir(&self.workdir)?;
+        let dir = open_or_create_minion_dir(&git)?;
         let raw =
             serde_json::to_vec_pretty(&self.items).context("failed to serialize the transcript")?;
-        let tmp = dir.join(TRANSCRIPT_TMP_FILE);
-        // Clear a leftover temp file (or a symlink the model planted there);
-        // removing a symlink removes the link itself, never its target.
-        match std::fs::remove_file(&tmp) {
+        // Remove any leftover temp entry (a symlink planted by the model is
+        // unlinked itself, never its target).
+        match unlinkat(&dir, TRANSCRIPT_TMP_FILE, AtFlags::empty()) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to clear transcript temp file {}", tmp.display())
-                });
-            }
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(error).context("failed to clear transcript temp file"),
         }
-        // `create_new` refuses an existing path, including a symlink, so the
-        // write cannot be redirected to a host file.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("failed to create transcript temp file {}", tmp.display()))?;
-        file.write_all(&raw)
-            .with_context(|| format!("failed to write transcript {}", tmp.display()))?;
-        drop(file);
-        // `rename` replaces the destination entry (even a symlink) without
-        // following it, inside the real directory checked above.
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("failed to replace transcript {}", self.path.display()))?;
+        let tmp = openat(
+            &dir,
+            TRANSCRIPT_TMP_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .context("failed to create transcript temp file")?;
+        let mut tmp = std::fs::File::from(tmp);
+        tmp.write_all(&raw)
+            .context("failed to write transcript temp file")?;
+        drop(tmp);
+        // `renameat` replaces the destination entry (even a symlink) without
+        // following it, inside the opened directory.
+        if let Err(error) = renameat(&dir, TRANSCRIPT_TMP_FILE, &dir, TRANSCRIPT_FILE_NAME) {
+            // A directory at the transcript path cannot be replaced by rename;
+            // remove it when it is an empty directory the model created and
+            // retry once. A non-empty directory still fails the save.
+            let removed = unlinkat(&dir, TRANSCRIPT_FILE_NAME, AtFlags::REMOVEDIR).is_ok();
+            if !removed {
+                return Err(error).context("failed to replace transcript");
+            }
+            renameat(&dir, TRANSCRIPT_TMP_FILE, &dir, TRANSCRIPT_FILE_NAME)
+                .context("failed to replace transcript")?;
+        }
         self.last_written = raw;
         self.saved_len = self.items.len();
         Ok(())
     }
 }
 
-/// Creates `path` when missing; refuses a symlink or non-directory so the
-/// transcript never follows a model-planted link out of the workspace.
-fn ensure_real_directory(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
-        Ok(_) => bail!(
-            "transcript directory {} is not a real directory; refusing to follow it",
-            path.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path)
-            .with_context(|| format!("failed to create transcript directory {}", path.display())),
-        Err(error) => Err(error)
-            .with_context(|| format!("failed to inspect transcript directory {}", path.display())),
-    }
-}
+const DIRECTORY_NAME: &str = "minion";
+const TRANSCRIPT_FILE_NAME: &str = "transcript.json";
 
 enum TranscriptFile {
     Missing,
     /// The path exists but cannot be used as a transcript file (symlink, FIFO,
-    /// directory, device, oversized file, or a file swapped while reading).
+    /// directory, device, unreadable, or oversized file).
     Unreadable(String),
     Raw(Vec<u8>),
 }
 
-/// Reads the transcript file without following symlinks and without reading
-/// non-regular or oversized files.
-fn read_transcript_file(path: &Path) -> Result<TranscriptFile> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TranscriptFile::Missing);
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect transcript {}", path.display()));
-        }
-    };
-    if !metadata.file_type().is_file() {
-        return Ok(TranscriptFile::Unreadable("not a regular file".to_string()));
-    }
-    if metadata.len() > MAX_TRANSCRIPT_BYTES as u64 {
-        return Ok(TranscriptFile::Unreadable(format!(
-            "file is too large ({} bytes)",
-            metadata.len()
-        )));
-    }
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TranscriptFile::Missing);
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to open transcript {}", path.display()));
-        }
-    };
-    let opened = file
-        .metadata()
-        .with_context(|| format!("failed to inspect transcript {}", path.display()))?;
-    if !same_file(&metadata, &opened) {
-        return Ok(TranscriptFile::Unreadable(
-            "file changed while it was being read".to_string(),
-        ));
-    }
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .with_context(|| format!("failed to read transcript {}", path.display()))?;
-    Ok(TranscriptFile::Raw(raw))
+/// Flags for opening a directory descriptor without following symlinks.
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// Whether the opened file is the same regular file as the one inspected on
-/// disk before opening it (guards against a symlink swapped in between).
-fn same_file(inspected: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    inspected.dev() == opened.dev()
-        && inspected.ino() == opened.ino()
-        && opened.file_type().is_file()
+/// Flags for reading the transcript: never follow a symlink and never block
+/// opening a FIFO (the descriptor is checked with `fstat` before reading).
+fn read_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+fn is_missing(error: &rustix::io::Errno) -> bool {
+    *error == rustix::io::Errno::NOENT
+}
+
+/// Errors meaning the path cannot be used as a transcript (symlink, non-file,
+/// permission denied, not a directory): reported to the model instead of
+/// failing the attempt.
+fn is_refused(error: &rustix::io::Errno) -> bool {
+    matches!(
+        *error,
+        rustix::io::Errno::LOOP
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::ISDIR
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM
+    )
+}
+
+/// Opens an existing directory without following a symlink at `path`.
+fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
+    openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Opens or creates a directory below an opened parent descriptor, one
+/// component at a time (`mkdirat` + `openat` with `O_NOFOLLOW`), refusing a
+/// symlink or other non-directory at that component.
+fn open_or_create_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Ok(dir) => return Ok(dir),
+        Err(error) if is_missing(&error) => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("directory {name} is not a real directory; refusing to follow symlinks")
+            });
+        }
+    }
+    match mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+        Ok(()) => {}
+        Err(error) if error == rustix::io::Errno::EXIST => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to create directory {name}"));
+        }
+    }
+    openat(parent, name, dir_flags(), Mode::empty()).with_context(|| {
+        format!("directory {name} is not a real directory; refusing to follow symlinks")
+    })
+}
+
+/// Opens `.git` relative to the workspace directory, creating it when missing.
+fn open_or_create_git_dir(workdir: &Path) -> Result<OwnedFd> {
+    let base = open_dir(workdir).with_context(|| {
+        format!(
+            "transcript directory {} is not a real directory; refusing to follow symlinks",
+            workdir.display()
+        )
+    })?;
+    open_or_create_dir(&base, ".git")
+}
+
+/// Opens `.git/minion` relative to the opened `.git` descriptor, creating it
+/// (one component, relative to the descriptor) when missing, without following
+/// symlinks in either step.
+fn open_or_create_minion_dir(git: &OwnedFd) -> Result<OwnedFd> {
+    open_or_create_dir(git, DIRECTORY_NAME)
+}
+
+/// Reads the transcript relative to the workspace directory, creating nothing.
+/// Directories are opened with `O_NOFOLLOW | O_DIRECTORY` and the transcript
+/// with `O_NOFOLLOW | O_NONBLOCK`, then checked with `fstat` on the opened
+/// descriptor: only a regular file within the size cap is read.
+fn read_transcript(workdir: &Path) -> TranscriptFile {
+    let base = match open_dir(workdir) {
+        Ok(base) => base,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open workspace ({error})"));
+        }
+    };
+    let git = match openat(&base, ".git", dir_flags(), Mode::empty()) {
+        Ok(git) => git,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open .git ({error})"));
+        }
+    };
+    let dir = match openat(&git, DIRECTORY_NAME, dir_flags(), Mode::empty()) {
+        Ok(dir) => dir,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open .git/minion ({error})"));
+        }
+    };
+    let file = match openat(&dir, TRANSCRIPT_FILE_NAME, read_flags(), Mode::empty()) {
+        Ok(file) => file,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => return TranscriptFile::Unreadable(format!("failed to open file ({error})")),
+    };
+    // The descriptor was opened with O_NONBLOCK, so openat cannot have hung on
+    // a FIFO; fstat on the same descriptor decides whether it is a regular file.
+    let stat = match fstat(&file) {
+        Ok(stat) => stat,
+        Err(error) => return TranscriptFile::Unreadable(format!("failed to inspect ({error})")),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return TranscriptFile::Unreadable("not a regular file".to_string());
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > MAX_TRANSCRIPT_BYTES as u64 {
+        return TranscriptFile::Unreadable(format!("file is too large ({} bytes)", stat.st_size));
+    }
+    let mut file = std::fs::File::from(file);
+    let mut raw = Vec::new();
+    {
+        let mut limited = std::io::Read::take(&mut file, (MAX_TRANSCRIPT_BYTES as u64) + 1);
+        if let Err(error) = limited.read_to_end(&mut raw) {
+            return TranscriptFile::Unreadable(format!("failed to read ({error})"));
+        }
+    }
+    if raw.len() > MAX_TRANSCRIPT_BYTES {
+        return TranscriptFile::Unreadable(format!(
+            "file is too large (over {MAX_TRANSCRIPT_BYTES} bytes)"
+        ));
+    }
+    TranscriptFile::Raw(raw)
 }
 
 /// Parses an edited transcript file: a JSON array of chat messages with no
@@ -2337,6 +2422,105 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fifo_and_oversized_and_unreadable_transcript_are_reported_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        let path = workdir.join(TRANSCRIPT_RELATIVE_PATH);
+
+        // A FIFO must not hang the host: O_NONBLOCK opens it and fstat rejects it.
+        std::fs::remove_file(&path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo should create the FIFO");
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts
+                .last()
+                .unwrap()
+                .contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // The save replaced the FIFO with a regular transcript file.
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+
+        // An oversized transcript is refused without being read into memory.
+        std::fs::write(
+            &path,
+            vec![b' '; crate::host_agent::MAX_TRANSCRIPT_BYTES + 1],
+        )
+        .unwrap();
+        transcript.begin_turn().unwrap();
+        let note = message_texts(&transcript.items).pop().unwrap();
+        assert!(
+            note.contains("could not be loaded (file is too large"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn planted_directory_at_transcript_path_is_replaced_on_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        let path = workdir.join(TRANSCRIPT_RELATIVE_PATH);
+
+        // The model replaces the transcript file with a directory.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts
+                .last()
+                .unwrap()
+                .contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // The save removed the empty directory and wrote a regular file.
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(matches!(
+            super::read_transcript(workdir),
+            TranscriptFile::Raw(_)
+        ));
+    }
+
+    #[test]
+    fn refused_errors_are_reported_as_unreadable_not_fatal() {
+        for error in [
+            rustix::io::Errno::LOOP,
+            rustix::io::Errno::NOTDIR,
+            rustix::io::Errno::ISDIR,
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::PERM,
+        ] {
+            assert!(is_refused(&error), "{error:?}");
+        }
+        assert!(!is_refused(&rustix::io::Errno::NOENT));
+        assert!(is_missing(&rustix::io::Errno::NOENT));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinked_minion_directory_is_refused() {
         use std::os::unix::fs::symlink;
 
@@ -2351,6 +2535,7 @@ mod tests {
         let error = transcript.initialize().unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("not a real directory"), "{text}");
+        assert!(text.contains("refusing to follow symlinks"), "{text}");
         assert!(
             std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
             "nothing may be written through the symlinked directory"

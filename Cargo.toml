@@ -14,6 +14,7 @@ all = "warn"
 anyhow = "1"
 openrouter-rs = "0.31"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
