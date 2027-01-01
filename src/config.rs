@@ -111,14 +111,13 @@ impl MergeMethod {
     }
 }
 
+/// The built-in agent: minion calls an OpenRouter-compatible model itself and
+/// runs the model's `bash` tool calls in a microsandbox microVM.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub enabled: bool,
-    pub mode: AgentMode,
     pub trigger: AgentTrigger,
-    pub command: Vec<String>,
-    pub env: Vec<String>,
     pub instructions: Option<String>,
     pub instructions_file: Option<PathBuf>,
     pub max_attempts: u32,
@@ -136,10 +135,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: AgentMode::External,
             trigger: AgentTrigger::CiFailed,
-            command: default_agent_command(),
-            env: Vec::new(),
             instructions: None,
             instructions_file: None,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
@@ -155,21 +151,6 @@ impl Default for AgentConfig {
     }
 }
 
-fn default_agent_command() -> Vec<String> {
-    ["opencode", "run", "--auto", "{prompt}"]
-        .into_iter()
-        .map(String::from)
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentMode {
-    #[default]
-    External,
-    Host,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTrigger {
@@ -178,23 +159,14 @@ pub enum AgentTrigger {
     All,
 }
 
+/// The microsandbox microVM every agent attempt runs in. The workspace is
+/// bind-mounted at `/work` inside the VM.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
-    pub backend: SandboxBackend,
-    pub image: Option<String>,
-    pub runtime: Option<String>,
-    pub extra_args: Vec<String>,
-    pub command: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxBackend {
-    #[default]
-    Host,
-    Container,
-    Custom,
+    pub image: String,
+    pub cpus: Option<u8>,
+    pub memory_mib: Option<u32>,
 }
 
 impl Config {
@@ -236,19 +208,13 @@ impl Config {
             );
         }
 
-        if self.agent.enabled && self.agent.mode == AgentMode::External {
-            ensure!(
-                !self.agent.command.is_empty(),
-                "agent.command must not be empty when agent.enabled is true"
-            );
-        }
-        if self.agent.enabled && self.agent.mode == AgentMode::Host {
+        if self.agent.enabled {
             ensure!(
                 self.agent
                     .model
                     .as_deref()
                     .is_some_and(|model| !model.trim().is_empty()),
-                "agent.model must not be blank when agent.enabled is true and agent.mode is \"host\""
+                "agent.model must not be blank when agent.enabled is true"
             );
         }
         ensure!(
@@ -293,23 +259,15 @@ impl Config {
             );
         }
 
-        match self.sandbox.backend {
-            SandboxBackend::Host => {}
-            SandboxBackend::Container => {
-                ensure!(
-                    self.sandbox
-                        .image
-                        .as_deref()
-                        .is_some_and(|image| !image.trim().is_empty()),
-                    "sandbox.image is required when sandbox.backend is \"container\""
-                );
-            }
-            SandboxBackend::Custom => {
-                ensure!(
-                    !self.sandbox.command.is_empty(),
-                    "sandbox.command must not be empty when sandbox.backend is \"custom\""
-                );
-            }
+        ensure!(
+            !self.sandbox.image.trim().is_empty(),
+            "sandbox.image must not be blank (an OCI image reference the microVM boots)"
+        );
+        if let Some(cpus) = self.sandbox.cpus {
+            ensure!(cpus >= 1, "sandbox.cpus must be at least 1");
+        }
+        if let Some(memory_mib) = self.sandbox.memory_mib {
+            ensure!(memory_mib >= 1, "sandbox.memory_mib must be at least 1");
         }
 
         Ok(())
@@ -412,7 +370,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    const MINIMAL: &str = "[github]\nowners = [\"tweedge\"]\n";
+    const MINIMAL: &str = "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"ubuntu:24.04\"\n";
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -462,13 +420,7 @@ mod tests {
         assert_eq!(config.auto_merge.merge_method, MergeMethod::Squash);
 
         assert!(!config.agent.enabled);
-        assert_eq!(config.agent.mode, AgentMode::External);
         assert_eq!(config.agent.trigger, AgentTrigger::CiFailed);
-        assert_eq!(
-            config.agent.command,
-            strings(&["opencode", "run", "--auto", "{prompt}"])
-        );
-        assert!(config.agent.env.is_empty());
         assert_eq!(config.agent.instructions, None);
         assert_eq!(config.agent.instructions_file, None);
         assert_eq!(config.agent.max_attempts, 2);
@@ -481,11 +433,9 @@ mod tests {
         assert_eq!(config.agent.bash_timeout_secs, 120);
         assert_eq!(config.agent.max_cost_usd, None);
 
-        assert_eq!(config.sandbox.backend, SandboxBackend::Host);
-        assert_eq!(config.sandbox.image, None);
-        assert_eq!(config.sandbox.runtime, None);
-        assert!(config.sandbox.extra_args.is_empty());
-        assert!(config.sandbox.command.is_empty());
+        assert_eq!(config.sandbox.image, "ubuntu:24.04");
+        assert_eq!(config.sandbox.cpus, None);
+        assert_eq!(config.sandbox.memory_mib, None);
 
         assert_eq!(config.config_dir, dir.path());
         assert_eq!(config.resolved_instructions_file(), None);
@@ -518,10 +468,7 @@ merge_method = "rebase"
 
 [agent]
 enabled = true
-mode = "host"
 trigger = "all"
-command = ["agent", "--go", "{prompt}"]
-env = ["ANTHROPIC_API_KEY", "EXTRA"]
 instructions_file = "agent.md"
 max_attempts = 5
 timeout_secs = 60
@@ -534,10 +481,9 @@ bash_timeout_secs = 45
 max_cost_usd = 2.5
 
 [sandbox]
-backend = "container"
-image = "ubuntu:24.04"
-runtime = "docker"
-extra_args = ["--network", "none"]
+image = "ghcr.io/example/toolchain:1"
+cpus = 4
+memory_mib = 4096
 "#;
         let path = write_config(dir.path(), text);
         let cfg = Config::load(&path).unwrap();
@@ -569,10 +515,7 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.auto_merge.merge_method, MergeMethod::Rebase);
 
         assert!(cfg.agent.enabled);
-        assert_eq!(cfg.agent.mode, AgentMode::Host);
         assert_eq!(cfg.agent.trigger, AgentTrigger::All);
-        assert_eq!(cfg.agent.command, strings(&["agent", "--go", "{prompt}"]));
-        assert_eq!(cfg.agent.env, strings(&["ANTHROPIC_API_KEY", "EXTRA"]));
         assert_eq!(cfg.agent.instructions, None);
         assert_eq!(cfg.agent.instructions_file, Some(PathBuf::from("agent.md")));
         assert_eq!(cfg.agent.max_attempts, 5);
@@ -585,11 +528,9 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.agent.bash_timeout_secs, 45);
         assert_eq!(cfg.agent.max_cost_usd, Some(2.5));
 
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Container);
-        assert_eq!(cfg.sandbox.image.as_deref(), Some("ubuntu:24.04"));
-        assert_eq!(cfg.sandbox.runtime.as_deref(), Some("docker"));
-        assert_eq!(cfg.sandbox.extra_args, strings(&["--network", "none"]));
-        assert!(cfg.sandbox.command.is_empty());
+        assert_eq!(cfg.sandbox.image, "ghcr.io/example/toolchain:1");
+        assert_eq!(cfg.sandbox.cpus, Some(4));
+        assert_eq!(cfg.sandbox.memory_mib, Some(4096));
 
         assert_eq!(cfg.config_dir, dir.path());
         assert_eq!(cfg.resolved_state_dir(), dir.path().join("state"));
@@ -624,7 +565,7 @@ extra_args = ["--network", "none"]
                 "unknown",
             ),
             (
-                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nunknown = 1\n",
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\nunknown = 1\n",
                 "unknown",
             ),
             (
@@ -640,15 +581,57 @@ extra_args = ["--network", "none"]
     }
 
     #[test]
+    fn removed_agent_and_sandbox_fields_are_rejected() {
+        // Pre-release break: the external agent CLI mode and the host,
+        // container, and custom sandbox backends were removed.
+        let cases = [
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\n[agent]\nmode = \"host\"\n",
+                "mode",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\n[agent]\ncommand = [\"opencode\"]\n",
+                "command",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\n[agent]\nenv = [\"EXTRA\"]\n",
+                "env",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nbackend = \"host\"\n",
+                "backend",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\nruntime = \"docker\"\n",
+                "runtime",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\nextra_args = []\n",
+                "extra_args",
+            ),
+            (
+                "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\ncommand = [\"wrap\"]\n",
+                "command",
+            ),
+        ];
+        for (text, field) in cases {
+            let err = load_err(text);
+            assert!(err.contains("unknown field"), "field {field}: {err}");
+            assert!(err.contains(field), "field {field}: {err}");
+        }
+    }
+
+    #[test]
     fn requires_owners_or_repositories() {
-        let err = load_err("poll_interval_secs = 60\n");
+        let err = load_err("poll_interval_secs = 60\n[sandbox]\nimage = \"x\"\n");
         assert!(err.contains("github.owners"), "{err}");
         assert!(err.contains("github.repositories"), "{err}");
 
-        let err = load_err("[github]\nowners = []\nrepositories = []\n");
+        let err = load_err("[github]\nowners = []\nrepositories = []\n[sandbox]\nimage = \"x\"\n");
         assert!(err.contains("github.owners"), "{err}");
 
-        let (_, cfg) = load_ok("[github]\nrepositories = [\"tweedge/goodbar\"]\n");
+        let (_, cfg) =
+            load_ok("[github]\nrepositories = [\"tweedge/goodbar\"]\n[sandbox]\nimage = \"x\"\n");
         assert_eq!(cfg.github.repositories, strings(&["tweedge/goodbar"]));
         assert!(cfg.github.owners.is_empty());
     }
@@ -664,13 +647,15 @@ extra_args = ["--network", "none"]
             "owner /name",
             "owner/na me",
         ] {
-            let text = format!("[github]\nrepositories = [\"{bad}\"]\n");
+            let text = format!("[github]\nrepositories = [\"{bad}\"]\n[sandbox]\nimage = \"x\"\n");
             let err = load_err(&text);
             assert!(err.contains("github.repositories"), "entry {bad:?}: {err}");
             assert!(err.contains("owner/name"), "entry {bad:?}: {err}");
         }
         for bad in ["goodbar", "a/b/c", "/name", "owner/", ""] {
-            let text = format!("{MINIMAL}exclude_repositories = [\"{bad}\"]\n");
+            let text = format!(
+                "[github]\nowners = [\"tweedge\"]\nexclude_repositories = [\"{bad}\"]\n[sandbox]\nimage = \"x\"\n"
+            );
             let err = load_err(&text);
             assert!(
                 err.contains("github.exclude_repositories"),
@@ -679,7 +664,9 @@ extra_args = ["--network", "none"]
             assert!(err.contains("owner/name"), "entry {bad:?}: {err}");
         }
 
-        let (_, cfg) = load_ok("[github]\nrepositories = [\"tweedge/goodbar\", \"acme/tools\"]\n");
+        let (_, cfg) = load_ok(
+            "[github]\nrepositories = [\"tweedge/goodbar\", \"acme/tools\"]\n[sandbox]\nimage = \"x\"\n",
+        );
         assert_eq!(
             cfg.github.repositories,
             strings(&["tweedge/goodbar", "acme/tools"])
@@ -706,68 +693,36 @@ extra_args = ["--network", "none"]
     }
 
     #[test]
-    fn agent_mode_accepts_only_lowercase_variants() {
-        for (text, expected) in [("external", AgentMode::External), ("host", AgentMode::Host)] {
-            let config_text = format!("{MINIMAL}[agent]\nmode = \"{text}\"\n");
-            assert_eq!(load_ok(&config_text).1.agent.mode, expected);
-        }
-        for bad in ["External", "HOST", "local"] {
-            let config_text = format!("{MINIMAL}[agent]\nmode = \"{bad}\"\n");
-            let err = load_err(&config_text);
-            assert!(err.contains("unknown variant"), "value {bad:?}: {err}");
-        }
-    }
-
-    #[test]
-    fn host_mode_requires_model_and_other_defaults() {
-        let err = load_err(&format!(
-            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\n"
-        ));
+    fn enabled_agent_requires_model() {
+        let err = load_err(&format!("{MINIMAL}[agent]\nenabled = true\n"));
         assert!(err.contains("agent.model"), "{err}");
 
         let err = load_err(&format!(
-            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"  \"\n"
+            "{MINIMAL}[agent]\nenabled = true\nmodel = \"  \"\n"
         ));
         assert!(err.contains("agent.model"), "{err}");
 
         let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n"
+            "{MINIMAL}[agent]\nenabled = true\nmodel = \"test/model\"\n"
         ));
         assert!(cfg.agent.enabled);
-        assert_eq!(cfg.agent.mode, AgentMode::Host);
         assert_eq!(cfg.agent.model.as_deref(), Some("test/model"));
         assert_eq!(cfg.agent.api_key_env, "OPENROUTER_API_KEY");
         assert_eq!(cfg.agent.api_url, "https://openrouter.ai/api/v1");
         assert_eq!(cfg.agent.max_turns, 60);
         assert_eq!(cfg.agent.bash_timeout_secs, 120);
         assert_eq!(cfg.agent.max_cost_usd, None);
-
-        // Host mode does not require agent.command (even an empty list is fine).
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\ncommand = []\n"
-        ));
-        assert!(cfg.agent.command.is_empty());
-
-        // Host mode does not require agent.env, and listing it is harmless.
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\nenv = [\"EXTRA\"]\n"
-        ));
-        assert_eq!(cfg.agent.env, strings(&["EXTRA"]));
     }
 
     #[test]
-    fn host_mode_with_agent_disabled_does_not_require_model() {
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[agent]\nenabled = false\nmode = \"host\"\n"
-        ));
-        assert_eq!(cfg.agent.mode, AgentMode::Host);
+    fn disabled_agent_does_not_require_model() {
+        let (_, cfg) = load_ok(&format!("{MINIMAL}[agent]\nenabled = false\n"));
         assert_eq!(cfg.agent.model, None);
     }
 
     #[test]
-    fn host_mode_blank_api_settings_and_zero_bounds_are_rejected() {
-        let base =
-            format!("{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n");
+    fn blank_api_settings_and_zero_bounds_are_rejected() {
+        let base = format!("{MINIMAL}[agent]\nenabled = true\nmodel = \"test/model\"\n");
 
         for (line, expected) in [
             ("api_key_env = \"  \"\n", "agent.api_key_env"),
@@ -788,8 +743,7 @@ extra_args = ["--network", "none"]
 
     #[test]
     fn max_cost_usd_must_be_finite_and_positive() {
-        let base =
-            format!("{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n");
+        let base = format!("{MINIMAL}[agent]\nenabled = true\nmodel = \"test/model\"\n");
         for bad in ["0", "0.0", "-1", "-0.01"] {
             let err = load_err(&format!("{base}max_cost_usd = {bad}\n"));
             assert!(err.contains("agent.max_cost_usd"), "value {bad}: {err}");
@@ -829,42 +783,40 @@ extra_args = ["--network", "none"]
     }
 
     #[test]
-    fn backend_accepts_only_lowercase_variants() {
-        let (_, cfg) = load_ok(&format!("{MINIMAL}[sandbox]\nbackend = \"host\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Host);
+    fn sandbox_image_is_required_and_non_blank() {
+        // Omitted [sandbox] section: image defaults to empty and is rejected.
+        let err = load_err("[github]\nowners = [\"tweedge\"]\n");
+        assert!(err.contains("sandbox.image"), "{err}");
 
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"container\"\nimage = \"ubuntu:24.04\"\n"
-        ));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Container);
+        let err = load_err("[github]\nowners = [\"tweedge\"]\n[sandbox]\n");
+        assert!(err.contains("sandbox.image"), "{err}");
 
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"custom\"\ncommand = [\"wrapper\"]\n"
-        ));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Custom);
+        let err = load_err("[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"\"\n");
+        assert!(err.contains("sandbox.image"), "{err}");
 
-        for bad in ["Host", "Container", "podman"] {
-            let config_text = format!("{MINIMAL}[sandbox]\nbackend = \"{bad}\"\n");
-            let err = load_err(&config_text);
-            assert!(err.contains("unknown variant"), "value {bad:?}: {err}");
-        }
+        let err = load_err("[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"  \"\n");
+        assert!(err.contains("sandbox.image"), "{err}");
+
+        // image is required even while the agent is disabled.
+        let (_, cfg) =
+            load_ok("[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"ubuntu:24.04\"\n");
+        assert!(!cfg.agent.enabled);
+        assert_eq!(cfg.sandbox.image, "ubuntu:24.04");
     }
 
     #[test]
-    fn enabled_agent_requires_command() {
-        let err = load_err(&format!("{MINIMAL}[agent]\nenabled = true\ncommand = []\n"));
-        assert!(err.contains("agent.command"), "{err}");
-
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[agent]\nenabled = false\ncommand = []\n"
-        ));
-        assert!(cfg.agent.command.is_empty());
-
-        let (_, cfg) = load_ok(&format!("{MINIMAL}[agent]\nenabled = true\n"));
-        assert_eq!(
-            cfg.agent.command,
-            strings(&["opencode", "run", "--auto", "{prompt}"])
-        );
+    fn sandbox_resources_must_be_positive() {
+        let base = "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"ubuntu:24.04\"\n";
+        for (line, expected) in [
+            ("cpus = 0\n", "sandbox.cpus"),
+            ("memory_mib = 0\n", "sandbox.memory_mib"),
+        ] {
+            let err = load_err(&format!("{base}{line}"));
+            assert!(err.contains(expected), "line {line:?}: {err}");
+        }
+        let (_, cfg) = load_ok(&format!("{base}cpus = 2\nmemory_mib = 512\n"));
+        assert_eq!(cfg.sandbox.cpus, Some(2));
+        assert_eq!(cfg.sandbox.memory_mib, Some(512));
     }
 
     #[test]
@@ -947,39 +899,6 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.poll_interval_secs, 1);
         assert_eq!(cfg.agent.max_attempts, 1);
         assert_eq!(cfg.agent.timeout_secs, 1);
-    }
-
-    #[test]
-    fn backend_specific_fields_are_required() {
-        let err = load_err(&format!("{MINIMAL}[sandbox]\nbackend = \"container\"\n"));
-        assert!(err.contains("sandbox.image"), "{err}");
-
-        let err = load_err(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"container\"\nimage = \"  \"\n"
-        ));
-        assert!(err.contains("sandbox.image"), "{err}");
-
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"container\"\nimage = \"ubuntu:24.04\"\n"
-        ));
-        assert_eq!(cfg.sandbox.image.as_deref(), Some("ubuntu:24.04"));
-
-        let err = load_err(&format!("{MINIMAL}[sandbox]\nbackend = \"custom\"\n"));
-        assert!(err.contains("sandbox.command"), "{err}");
-
-        let err = load_err(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"custom\"\ncommand = []\n"
-        ));
-        assert!(err.contains("sandbox.command"), "{err}");
-
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}[sandbox]\nbackend = \"custom\"\ncommand = [\"my-wrapper\"]\n"
-        ));
-        assert_eq!(cfg.sandbox.command, strings(&["my-wrapper"]));
-
-        let (_, cfg) = load_ok(&format!("{MINIMAL}[sandbox]\nbackend = \"host\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Host);
-        assert_eq!(cfg.sandbox.image, None);
     }
 
     #[test]
@@ -1076,17 +995,17 @@ extra_args = ["--network", "none"]
 
     #[test]
     fn merge_authors_falls_back_to_trusted_authors() {
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}trusted_authors = [\"dependabot[bot]\", \"tweedge\"]\n"
-        ));
+        let (_, cfg) = load_ok(
+            "[github]\nowners = [\"tweedge\"]\ntrusted_authors = [\"dependabot[bot]\", \"tweedge\"]\n[sandbox]\nimage = \"x\"\n",
+        );
         assert_eq!(
             cfg.merge_authors(),
             strings(&["dependabot[bot]", "tweedge"])
         );
 
-        let (_, cfg) = load_ok(&format!(
-            "{MINIMAL}trusted_authors = [\"dependabot[bot]\", \"tweedge\"]\n[auto_merge]\nauthors = [\"renovate[bot]\"]\n"
-        ));
+        let (_, cfg) = load_ok(
+            "[github]\nowners = [\"tweedge\"]\ntrusted_authors = [\"dependabot[bot]\", \"tweedge\"]\n[auto_merge]\nauthors = [\"renovate[bot]\"]\n[sandbox]\nimage = \"x\"\n",
+        );
         assert_eq!(cfg.merge_authors(), strings(&["renovate[bot]"]));
     }
 
@@ -1095,7 +1014,10 @@ extra_args = ["--network", "none"]
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("conf");
         fs::create_dir_all(&nested).unwrap();
-        let path = write_config(&nested, &format!("state_dir = \"state\"\n{MINIMAL}"));
+        let path = write_config(
+            &nested,
+            "state_dir = \"state\"\n[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"x\"\n",
+        );
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.config_dir, nested);
         assert_eq!(cfg.resolved_state_dir(), nested.join("state"));

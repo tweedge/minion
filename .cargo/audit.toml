@@ -1,0 +1,14 @@
+# cargo-audit policy for `cargo audit --deny warnings` in CI.
+# (cargo-deny reads deny.toml; cargo-audit does not, so the same ignores are
+# listed here too.)
+[advisories]
+# Unmaintained (not vulnerable) crates pulled in by the microsandbox SDK's
+# dependency tree; nothing in minion calls them directly and there is no
+# patched release to move to yet. Remove an entry once microsandbox stops
+# depending on it.
+ignore = [
+  "RUSTSEC-2026-0440", # astral-tokio-tar (microsandbox, microsandbox-image)
+  "RUSTSEC-2026-0374", # basic-toml (age -> i18n-config)
+  "RUSTSEC-2025-0141", # bincode (microsandbox-filesystem, msb_krun)
+  "RUSTSEC-2026-0543", # chrono (microsandbox and sibling crates)
+]

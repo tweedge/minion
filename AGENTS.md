@@ -7,7 +7,7 @@ that actually enforces it.
 
 ## What this repository is
 
-minion is a small, Linux-only pull request helper. It lists open pull requests from trusted authors on configured GitHub repositories, optionally merges completely green low-risk ones, and otherwise runs a coding agent inside a sandbox against a throwaway clone so the agent can fix the failing pull request. The agent is a user-supplied CLI (`agent.mode = "external"`, the default) or minion's built-in host loop (`agent.mode = "host"`), where minion calls an OpenRouter-compatible model with its API key kept on the host and executes the model's `bash` tool calls in the sandbox (`src/host_agent.rs`). It never starts an agent when there is nothing to do.
+minion is a small, Linux-only pull request helper. It lists open pull requests from trusted authors on configured GitHub repositories, optionally merges completely green low-risk ones, and otherwise runs a coding agent in a [microsandbox](https://github.com/superradcompany/microsandbox) microVM against a throwaway clone so the agent can fix the failing pull request. Minion is the agent: it calls an OpenRouter-compatible model itself (the API key and the GitHub token stay on the host and never enter the VM) and executes the model's `bash` tool calls in the microVM (`src/host_agent.rs`, `src/sandbox.rs`). MicroVMs are the only sandbox: there is no host, container, or custom-wrapper backend and no external agent CLI mode. It never starts an agent when there is nothing to do.
 
 ## Rules
 
@@ -19,6 +19,7 @@ minion is a small, Linux-only pull request helper. It lists open pull requests f
   (`.github/workflows/ci.yml`).
 - **Tests.** `cargo test --locked --all-targets` (same workflow). Every
   behaviour change needs a test in the module it changes or in `tests/`.
+  Tests that boot real microVMs (microsandbox, KVM) are `#[ignore = "requires KVM and a microsandbox runtime"]` so CI runners without KVM stay green; run them on a host with `/dev/kvm`, the `msb` runtime and `libkrunfw`, and the `buildpack-deps:bookworm-scm` image cached (for example `sg kvm -c 'cargo test --locked --all-targets -- --ignored --test-threads=1'`).
 - **Dependencies.** `cargo audit --deny warnings` and `cargo deny check`
   (`ci.yml`, supply-chain job) plus Dependabot (`.github/dependabot.yml`).
 - **Unsafe code is forbidden.** `unsafe_code = "forbid"` in `Cargo.toml`.
@@ -30,7 +31,7 @@ minion is a small, Linux-only pull request helper. It lists open pull requests f
 - **goodbar audits this repository.** `.github/workflows/goodbar.yml` runs the
   audit on every pull request and fails below grade B; `goodbar verify` fails
   when the committed `goodbar.audit.json` drifts.
-- **The container sandbox never gets the GitHub token or the host agent's model API key.** The host clones and pushes; the container backend only sees the environment variable names listed in `agent.env`, with the token variable and, in host mode, `agent.api_key_env` filtered out. The `host` and `custom` backends inherit the host environment, so use them only with an agent you trust.
+- **A microVM never gets the GitHub token or the model API key.** The host clones and pushes and holds the model client; the microVM only sees what its OCI image contains, with the workspace bind-mounted at `/work`. `verify_command` runs in the same microVM as the attempt's `bash` calls.
 
 ## After changing the repository layout or gates
 

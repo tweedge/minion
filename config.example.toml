@@ -18,7 +18,9 @@ poll_interval_secs = 300
 
 [github]
 # Name of the environment variable holding the GitHub token (default: GITHUB_TOKEN).
-# The token is required on startup; missing or empty is an error.
+# The token is required on startup; missing or empty is an error. It stays on
+# the host: it is used for API calls and host-side clone/push and is never
+# passed into a microVM.
 token_env = "GITHUB_TOKEN"
 
 # GitHub REST/GraphQL API base URL (default: https://api.github.com).
@@ -67,30 +69,16 @@ max_changed_files = 0
 merge_method = "squash"
 
 [agent]
-# Run a coding agent on pull requests that need work (default: false).
+# Run the built-in coding agent on pull requests that need work (default: false).
+# The agent is minion's own loop: it calls an OpenRouter-compatible model and
+# runs the model's bash tool calls inside a microsandbox microVM (see
+# [sandbox]).
 enabled = false
 
 # When to run the agent: "ci_failed" runs only when checks failed, there are
 # merge conflicts, or the branch is behind; "all" runs for every eligible
 # trusted non-fork pull request with no pending checks (default: "ci_failed").
 trigger = "ci_failed"
-
-# Agent mode: "external" runs `command` as a user-supplied agent CLI inside the
-# sandbox (the default); "host" runs minion's built-in loop, where minion calls
-# the model itself and executes the model's bash tool calls in the sandbox
-# (default: "external").
-mode = "external"
-
-# Agent argv for mode = "external". A "{prompt}" token is replaced with the
-# prompt; if no token equals "{prompt}", the prompt is sent on the agent's stdin.
-# Ignored in host mode.
-command = ["opencode", "run", "--auto", "{prompt}"]
-
-# Host environment variables forwarded into the container sandbox by name only.
-# The GitHub token is never forwarded, even if its name is listed here, and in
-# host mode the model API key variable is excluded too. Does not affect what
-# the host agent's bash tool calls can see in the host/custom backends.
-env = ["ANTHROPIC_API_KEY"]
 
 # Inline extra instructions for the agent. Do not set together with
 # `instructions_file`.
@@ -104,24 +92,24 @@ env = ["ANTHROPIC_API_KEY"]
 # Maximum agent attempts per pull request and head commit (default: 2).
 max_attempts = 2
 
-# Timeout in seconds for each agent run and verification command (default: 1800).
+# Timeout in seconds for each agent attempt and its verification command
+# (default: 1800).
 timeout_secs = 1800
 
-# argv run in the sandbox after the agent exits successfully; it must exit 0
-# for the attempt to count. Empty skips verification (default: []).
+# argv run inside the same microVM after the agent finishes successfully; it
+# must exit 0 for the attempt to count. Empty skips verification (default: []).
 # Example: verify_command = ["cargo", "test", "--locked"]
 verify_command = []
 
-# --- Host agent settings (used only when mode = "host") ---
-
-# Model identifier sent to the OpenRouter API. Required when enabled in host
-# mode, e.g. "anthropic/claude-sonnet-4" or "deepseek/deepseek-chat".
+# Model identifier sent to the OpenRouter API. Required (non-blank) when
+# `enabled` is true, e.g. "anthropic/claude-sonnet-4" or
+# "deepseek/deepseek-chat".
 # model = ""
 
 # Name of the environment variable holding the OpenRouter API key (default:
-# OPENROUTER_API_KEY). Required on startup when enabled in host mode (except
-# for --dry-run); the key stays in minion on the host and is never passed into
-# the container sandbox.
+# OPENROUTER_API_KEY). Required on startup when enabled (except for
+# --dry-run); the key stays in minion on the host and is never passed into a
+# microVM.
 # api_key_env = "OPENROUTER_API_KEY"
 
 # OpenRouter-compatible API base URL (default: https://openrouter.ai/api/v1).
@@ -142,33 +130,25 @@ verify_command = []
 # number greater than 0 when set.
 # max_cost_usd = 5.0
 
-# In host mode the model's conversation is written after every turn to
+# The model's conversation is written after every turn to
 # `.git/minion/transcript.json` inside the workspace (relative to the
 # repository root, so the working tree stays clean). The model may edit that
-# file to remove, shorten or reorganize its own context; minion adopts the
-# edited version before the next model call and restores the previous
-# transcript with a note when an edit cannot be loaded or is rejected by the
-# API.
+# file from inside the microVM to remove, shorten or reorganize its own
+# context; minion adopts the edited version before the next model call and
+# restores the previous transcript with a note when an edit cannot be loaded
+# or is rejected by the API.
 
 [sandbox]
-# Where the agent and verification commands run (default: "host"):
-#   "host"      - directly on the host; only for trusted agents
-#   "container" - podman or docker; requires `image`
-#   "custom"    - a wrapper command prepended to every command; requires `command`
-backend = "host"
+# OCI image the microVM boots, pulled on first use by microsandbox. Required.
+# The image must contain bash, git, and the project toolchain the agent needs
+# (for example "buildpack-deps:bookworm-scm" or your own toolchain image such
+# as "ghcr.io/your-org/ci:trixie"). The throwaway workspace is bind-mounted at
+# /work inside the VM and is the working directory for every command.
+image = "buildpack-deps:bookworm-scm"
 
-# Container image for backend = "container". It must contain git and the
-# agent CLI/toolchain. The repository is bind-mounted at /work.
-# image = "ubuntu:24.04"
+# vCPUs for the microVM (optional; unset uses the microsandbox default of 1).
+# cpus = 2
 
-# Container runtime for backend = "container": "docker" or "podman".
-# Unset tries `podman --version` and then `docker --version`.
-# runtime = "podman"
-
-# Extra arguments inserted before the image in `runtime run`.
-# extra_args = ["--network", "none"]
-
-# Wrapper argv for backend = "custom", prepended to every command. Every
-# "{workdir}" occurrence is replaced with the workspace path. For example a
-# microVM/VM wrapper such as lima, colima, apple container, or qemu.
-# command = ["lima", "wrapper", "run", "--workdir", "{workdir}", "--"]
+# Memory for the microVM in MiB (optional; unset uses the microsandbox
+# default).
+# memory_mib = 1024

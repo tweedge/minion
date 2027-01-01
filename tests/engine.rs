@@ -1,9 +1,13 @@
+// The microsandbox SDK's async calls make deep future types; the engine's
+// top-level future needs a larger query depth limit to compile.
+#![recursion_limit = "256"]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
-use minion_maintainer::config::{AgentMode, Config};
+use minion_maintainer::config::Config;
 use minion_maintainer::engine::{Engine, RunSummary};
 use minion_maintainer::github::Github;
 use minion_maintainer::sandbox::Sandbox;
@@ -444,13 +448,15 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_string()).collect()
 }
 
+/// Image with bash and git, used by the VM-backed agent tests.
+const VM_TEST_IMAGE: &str = "buildpack-deps:bookworm-scm";
+
+#[derive(Clone)]
 struct ConfigSpec {
     owners: Vec<String>,
     repositories: Vec<String>,
     auto_merge: bool,
     agent: bool,
-    agent_mode: &'static str,
-    agent_command: Vec<String>,
     agent_model: Option<&'static str>,
     agent_api_url: Option<String>,
     agent_max_cost_usd: Option<f64>,
@@ -465,13 +471,7 @@ impl Default for ConfigSpec {
             repositories: strings(&["owner/repo"]),
             auto_merge: false,
             agent: false,
-            agent_mode: "external",
-            agent_command: strings(&[
-                "sh",
-                "-c",
-                "echo fixed >> file.txt && git add -A && git commit -qm fix",
-            ]),
-            agent_model: None,
+            agent_model: Some("test/model"),
             agent_api_url: None,
             agent_max_cost_usd: None,
             verify_command: Vec::new(),
@@ -483,7 +483,6 @@ impl Default for ConfigSpec {
 fn load_config(dir: &Path, api_url: &str, git_base_url: &str, spec: &ConfigSpec) -> Config {
     let owners = serde_json::to_string(&spec.owners).unwrap();
     let repositories = serde_json::to_string(&spec.repositories).unwrap();
-    let command = serde_json::to_string(&spec.agent_command).unwrap();
     let mut agent_extra = String::new();
     if let Some(model) = spec.agent_model {
         agent_extra.push_str(&format!("model = \"{model}\"\n"));
@@ -515,19 +514,18 @@ merge_method = "squash"
 
 [agent]
 enabled = {agent}
-mode = "{agent_mode}"
-command = {command}
 max_attempts = {max_attempts}
 timeout_secs = 30
 {agent_extra}
 [sandbox]
-backend = "custom"
-command = ["sh", "-c", "exec \"$@\"", "wrap"]
+image = "{image}"
+cpus = 1
+memory_mib = 512
 "#,
         auto_merge = spec.auto_merge,
         agent = spec.agent,
-        agent_mode = spec.agent_mode,
         max_attempts = spec.max_attempts,
+        image = VM_TEST_IMAGE,
     );
     let path = dir.join("config.toml");
     std::fs::write(&path, text).unwrap();
@@ -537,9 +535,9 @@ command = ["sh", "-c", "exec \"$@\"", "wrap"]
 fn build_engine(cfg: Config, dry_run: bool) -> Engine {
     let state_dir = cfg.resolved_state_dir();
     let state = StateStore::open(&state_dir).unwrap();
-    let sandbox = Sandbox::new(&cfg.sandbox, &cfg.agent.env).unwrap();
+    let sandbox = Sandbox::new(&cfg.sandbox).unwrap();
     let gh = Github::new(&cfg.github.api_url, "test-token".to_string()).unwrap();
-    let model_api_key = (cfg.agent.mode == AgentMode::Host).then(|| "test-model-key".to_string());
+    let model_api_key = cfg.agent.enabled.then(|| "test-model-key".to_string());
     Engine::new(
         cfg,
         gh,
@@ -581,18 +579,21 @@ impl Fixture {
         self.state_dir().join("state.json")
     }
 
-    fn marker(&self) -> PathBuf {
-        self.tmp.path().join("agent-invocations.log")
-    }
-
-    fn agent_invocations(&self) -> usize {
-        std::fs::read_to_string(self.marker())
-            .map(|text| text.lines().count())
-            .unwrap_or(0)
-    }
-
     fn engine(&self, spec: &ConfigSpec, dry_run: bool) -> Engine {
-        let cfg = load_config(self.tmp.path(), &self.mock.url, &self.git_base_url(), spec);
+        self.engine_with_model(spec, dry_run, None)
+    }
+
+    fn engine_with_model(
+        &self,
+        spec: &ConfigSpec,
+        dry_run: bool,
+        model_url: Option<&str>,
+    ) -> Engine {
+        let mut spec = spec.clone();
+        if let Some(url) = model_url {
+            spec.agent_api_url = Some(url.to_string());
+        }
+        let cfg = load_config(self.tmp.path(), &self.mock.url, &self.git_base_url(), &spec);
         build_engine(cfg, dry_run)
     }
 
@@ -612,17 +613,6 @@ impl Fixture {
             .map(|entries| entries.count())
             .unwrap_or(0)
     }
-}
-
-/// Agent command that records each invocation in the marker file and then
-/// runs `body` from the workspace.
-fn counting_command(marker: &Path, body: &str) -> Vec<String> {
-    vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        format!("echo run >> \"$0\"; {body}"),
-        marker.display().to_string(),
-    ]
 }
 
 fn seed_state(state_dir: &Path, prs: Value) {
@@ -740,7 +730,6 @@ async fn merges_clean_trusted_pr_and_records_state() {
             ..RunSummary::default()
         }
     );
-    assert!(!fx.marker().exists(), "agent must not run");
 
     let requests = fx.mock.requests();
     let calls: Vec<(&str, &str)> = requests
@@ -786,10 +775,12 @@ async fn untrusted_author_is_skipped_without_mutations() {
             &[passed_check("build")],
         )],
     );
+    // The agent is enabled, but the untrusted author is skipped before any
+    // microVM is booted or the model is called (the model URL is unreachable).
     let spec = ConfigSpec {
         auto_merge: true,
         agent: true,
-        agent_command: counting_command(&fx.marker(), "echo fixed >> file.txt"),
+        agent_api_url: Some("http://127.0.0.1:1".to_string()),
         ..ConfigSpec::default()
     };
     let mut engine = fx.engine(&spec, false);
@@ -814,7 +805,6 @@ async fn untrusted_author_is_skipped_without_mutations() {
     assert_eq!(calls, vec![("POST".to_string(), "/graphql".to_string())]);
     assert!(!fx.state_file().exists());
     assert!(!fx.work_dir().exists());
-    assert_eq!(fx.agent_invocations(), 0);
 }
 
 // (c) Merge refused by GitHub: error counted, no state written.
@@ -897,10 +887,24 @@ async fn merge_refusal_with_merged_false_counts_error() {
     assert!(!fx.state_file().exists());
 }
 
-// (d) Agent path success: clone, fix, verify, push, record, clean up.
+// (d) Agent path success: clone, fix in the microVM, push, record, clean up.
 #[tokio::test]
+#[ignore = "requires KVM and a microsandbox runtime"]
 async fn agent_fixes_failed_pr_pushes_and_records_success() {
     let fx = Fixture::new().await;
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+            ),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
     fx.mock.set_prs(
         "owner/repo",
         vec![pr_node(
@@ -913,13 +917,9 @@ async fn agent_fixes_failed_pr_pushes_and_records_success() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -932,7 +932,11 @@ async fn agent_fixes_failed_pr_pushes_and_records_success() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 1);
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "one tool-call turn and one final reply"
+    );
     assert!(fx.mock.requests_with_method("PUT").is_empty());
 
     let record = fx.status_record("owner/repo#7");
@@ -947,10 +951,24 @@ async fn agent_fixes_failed_pr_pushes_and_records_success() {
 }
 
 // (e, i) After a push, the next pass with GitHub reporting the new green head
-// only skips: no second agent run.
+// only skips: no second agent run and no further model request.
 #[tokio::test]
+#[ignore = "requires KVM and a microsandbox runtime"]
 async fn second_run_after_success_does_not_rerun_agent() {
     let fx = Fixture::new().await;
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+            ),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
     fx.mock.set_prs(
         "owner/repo",
         vec![pr_node(
@@ -963,18 +981,14 @@ async fn second_run_after_success_does_not_rerun_agent() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
     let first = engine.run_once().await.unwrap();
     assert_eq!(first.agent_succeeded, 1);
     let record = fx.status_record("owner/repo#7");
     let new_head = record.head_oid.clone();
-    assert_eq!(fx.agent_invocations(), 1);
+    assert_eq!(model.requests().len(), 2);
 
     // GitHub now reports the pushed commit with green checks.
     fx.mock.set_prs(
@@ -998,14 +1012,18 @@ async fn second_run_after_success_does_not_rerun_agent() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 1, "agent must not run again");
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "the model must not be called again"
+    );
     assert_eq!(fx.status_record("owner/repo#7"), record);
     assert_eq!(fx.git.bare_head(), new_head);
     assert_eq!(fx.work_dir_entries(), 0);
 }
 
 // (e ii) AgentSucceeded at max attempts on the same head escalates without
-// running the agent.
+// running the agent (the model URL is unreachable and no VM is booted).
 #[tokio::test]
 async fn agent_succeeded_at_max_attempts_escalates_without_running() {
     let fx = Fixture::new().await;
@@ -1033,10 +1051,7 @@ async fn agent_succeeded_at_max_attempts_escalates_without_running() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
+        agent_api_url: Some("http://127.0.0.1:1".to_string()),
         max_attempts: 2,
         ..ConfigSpec::default()
     };
@@ -1053,7 +1068,6 @@ async fn agent_succeeded_at_max_attempts_escalates_without_running() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 0, "agent must not run");
     let record = fx.status_record("owner/repo#7");
     assert_eq!(record.status, PrStatus::Escalated);
     assert_eq!(record.head_oid, fx.git.head_oid);
@@ -1063,8 +1077,10 @@ async fn agent_succeeded_at_max_attempts_escalates_without_running() {
     assert!(!fx.work_dir().exists());
 }
 
-// AgentSucceeded below max attempts on the same head continues the episode.
+// AgentSucceeded below max attempts on the same head continues the episode:
+// only attempt 2 runs, in a fresh microVM.
 #[tokio::test]
+#[ignore = "requires KVM and a microsandbox runtime"]
 async fn agent_succeeded_below_max_attempts_continues_episode() {
     let fx = Fixture::new().await;
     seed_state(
@@ -1079,6 +1095,19 @@ async fn agent_succeeded_below_max_attempts_continues_episode() {
             }
         }),
     );
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+            ),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
     fx.mock.set_prs(
         "owner/repo",
         vec![pr_node(
@@ -1091,14 +1120,10 @@ async fn agent_succeeded_below_max_attempts_continues_episode() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
         max_attempts: 2,
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -1111,7 +1136,12 @@ async fn agent_succeeded_below_max_attempts_continues_episode() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 1, "only attempt 2 runs");
+    // One model conversation: the resumed attempt is attempt 2.
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "only attempt 2 runs");
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let prompt = body["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("Attempt 2."), "{prompt}");
     let record = fx.status_record("owner/repo#7");
     assert_eq!(record.status, PrStatus::AgentSucceeded);
     assert_ne!(record.head_oid, fx.git.head_oid);
@@ -1148,10 +1178,7 @@ async fn escalated_record_at_same_head_skips_without_running_agent() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
+        agent_api_url: Some("http://127.0.0.1:1".to_string()),
         ..ConfigSpec::default()
     };
     let mut engine = fx.engine(&spec, false);
@@ -1167,7 +1194,6 @@ async fn escalated_record_at_same_head_skips_without_running_agent() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 0);
     let record = fx.status_record("owner/repo#7");
     assert_eq!(record.status, PrStatus::Escalated);
     assert_eq!(record.last_error.as_deref(), Some("boom"));
@@ -1175,10 +1201,18 @@ async fn escalated_record_at_same_head_skips_without_running_agent() {
     assert!(!fx.work_dir().exists());
 }
 
-// (f) Agent that always fails escalates after max attempts.
+// (f) Agent whose model always fails escalates after max attempts; every
+// attempt still cleans up its workspace and microVM.
 #[tokio::test]
+#[ignore = "requires KVM and a microsandbox runtime"]
 async fn agent_failure_escalates_after_max_attempts() {
     let fx = Fixture::new().await;
+    let error = json!({"error": {"code": 400, "message": "bad request"}});
+    let model = MockModelServer::start(vec![
+        (400, "Bad Request", error.clone()),
+        (400, "Bad Request", error),
+    ])
+    .await;
     fx.mock.set_prs(
         "owner/repo",
         vec![pr_node(
@@ -1191,11 +1225,10 @@ async fn agent_failure_escalates_after_max_attempts() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(&fx.marker(), "exit 1"),
         max_attempts: 2,
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -1208,16 +1241,12 @@ async fn agent_failure_escalates_after_max_attempts() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 2);
     let record = fx.status_record("owner/repo#7");
     assert_eq!(record.status, PrStatus::Escalated);
     assert_eq!(record.head_oid, fx.git.head_oid);
     assert_eq!(record.attempts, 2);
     let last_error = record.last_error.unwrap_or_default();
-    assert!(
-        last_error.contains("exited with code Some(1)"),
-        "{last_error}"
-    );
+    assert!(last_error.contains("model request failed"), "{last_error}");
     assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
     assert_eq!(fx.git.bare_head(), fx.git.head_oid);
     assert_eq!(fx.work_dir_entries(), 0);
@@ -1251,10 +1280,7 @@ async fn dry_run_performs_no_mutations() {
     let spec = ConfigSpec {
         auto_merge: true,
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
+        agent_api_url: Some("http://127.0.0.1:1".to_string()),
         ..ConfigSpec::default()
     };
     let mut engine = fx.engine(&spec, true);
@@ -1270,7 +1296,6 @@ async fn dry_run_performs_no_mutations() {
         }
     );
     assert!(fx.mock.requests_with_method("PUT").is_empty());
-    assert_eq!(fx.agent_invocations(), 0);
     assert!(!fx.state_file().exists());
     // The pre-existing stale workspace is left alone (no sweeping in dry-run).
     assert!(fx.work_dir().join("stale/file.txt").is_file());
@@ -1384,12 +1409,10 @@ async fn clone_failure_counts_error_without_state() {
             &[failed_check("test")],
         )],
     );
+    // The clone fails before any microVM boots or the model is called.
     let spec = ConfigSpec {
         agent: true,
-        agent_command: counting_command(
-            &fx.marker(),
-            "echo fixed >> file.txt && git add -A && git commit -qm fix",
-        ),
+        agent_api_url: Some("http://127.0.0.1:1".to_string()),
         ..ConfigSpec::default()
     };
     let mut engine = fx.engine(&spec, false);
@@ -1405,7 +1428,6 @@ async fn clone_failure_counts_error_without_state() {
             ..RunSummary::default()
         }
     );
-    assert_eq!(fx.agent_invocations(), 0);
     assert!(!fx.state_file().exists());
     assert_eq!(fx.work_dir_entries(), 0);
     assert_eq!(fx.git.bare_head(), fx.git.head_oid);
@@ -1469,12 +1491,14 @@ async fn sweep_failure_does_not_abort_the_pass() {
     assert_eq!(fx.status_record("owner/repo#5").status, PrStatus::Merged);
 }
 
-// Host-mode agent end to end: the model calls bash to edit and commit, the
-// host executes it in the sandbox, verifies, pushes, and records success.
+// Agent end to end in a microVM: the model calls bash to edit and commit, the
+// command runs in the microVM against the bind-mounted workspace, minion
+// verifies with a command in the same VM, pushes, and records success.
 // The tool command also asserts that the transcript file already exists
 // inside .git/minion before the call and does not dirty the working tree.
 #[tokio::test]
-async fn host_agent_fixes_failed_pr_end_to_end() {
+#[ignore = "requires KVM and a microsandbox runtime"]
+async fn agent_fixes_failed_pr_end_to_end() {
     let fx = Fixture::new().await;
     let model = MockModelServer::start(vec![
         (
@@ -1501,13 +1525,10 @@ async fn host_agent_fixes_failed_pr_end_to_end() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_mode: "host",
-        agent_model: Some("test/model"),
-        agent_api_url: Some(model.url.clone()),
         verify_command: strings(&["sh", "-c", "grep -q fixed file.txt"]),
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -1543,9 +1564,11 @@ async fn host_agent_fixes_failed_pr_end_to_end() {
     assert_eq!(body["parallel_tool_calls"], false);
 }
 
-// A host-mode model failure is retried with feedback and then escalated.
+// A model failure is retried (each attempt in a fresh microVM) with feedback
+// and then escalated.
 #[tokio::test]
-async fn host_agent_model_error_escalates_after_max_attempts() {
+#[ignore = "requires KVM and a microsandbox runtime"]
+async fn agent_model_error_escalates_after_max_attempts() {
     let fx = Fixture::new().await;
     let error_reply = json!({"error": {"code": 400, "message": "bad request"}});
     let model = MockModelServer::start(vec![
@@ -1565,13 +1588,10 @@ async fn host_agent_model_error_escalates_after_max_attempts() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_mode: "host",
-        agent_model: Some("test/model"),
-        agent_api_url: Some(model.url.clone()),
         max_attempts: 2,
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -1580,7 +1600,7 @@ async fn host_agent_model_error_escalates_after_max_attempts() {
     assert_eq!(record.status, PrStatus::Escalated);
     assert_eq!(record.attempts, 2);
     let last_error = record.last_error.unwrap_or_default();
-    assert!(last_error.contains("host agent failed"), "{last_error}");
+    assert!(last_error.contains("agent failed"), "{last_error}");
     assert!(last_error.contains("model request failed"), "{last_error}");
     assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
     assert_eq!(model.requests().len(), 2, "one request per attempt");
@@ -1588,10 +1608,11 @@ async fn host_agent_model_error_escalates_after_max_attempts() {
     assert_eq!(fx.work_dir_entries(), 0);
 }
 
-// A host-mode attempt over the configured cost cap fails before running its
-// tool calls and is retried with feedback, then escalated.
+// An attempt over the configured cost cap fails before running its tool calls
+// and is retried with feedback in a fresh microVM, then escalated.
 #[tokio::test]
-async fn host_agent_cost_limit_escalates_with_cost_error() {
+#[ignore = "requires KVM and a microsandbox runtime"]
+async fn agent_cost_limit_escalates_with_cost_error() {
     let fx = Fixture::new().await;
     let mut reply = model_tool_call_reply("call-1", "bash", r#"{"command":"touch ran.txt"}"#);
     reply["usage"]["cost"] = json!(0.05);
@@ -1608,14 +1629,11 @@ async fn host_agent_cost_limit_escalates_with_cost_error() {
     );
     let spec = ConfigSpec {
         agent: true,
-        agent_mode: "host",
-        agent_model: Some("test/model"),
-        agent_api_url: Some(model.url.clone()),
         agent_max_cost_usd: Some(0.01),
         max_attempts: 2,
         ..ConfigSpec::default()
     };
-    let mut engine = fx.engine(&spec, false);
+    let mut engine = fx.engine_with_model(&spec, false, Some(&model.url));
 
     let summary = engine.run_once().await.unwrap();
 
@@ -1624,7 +1642,7 @@ async fn host_agent_cost_limit_escalates_with_cost_error() {
     assert_eq!(record.status, PrStatus::Escalated);
     assert_eq!(record.attempts, 2);
     let last_error = record.last_error.unwrap_or_default();
-    assert!(last_error.contains("host agent failed"), "{last_error}");
+    assert!(last_error.contains("agent failed"), "{last_error}");
     assert!(last_error.contains("cost limit exceeded"), "{last_error}");
     assert!(last_error.contains("$0.0500 > $0.0100"), "{last_error}");
     assert!(last_error.contains("Attempt 2 failed"), "{last_error}");

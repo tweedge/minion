@@ -2,7 +2,8 @@
 name = "minion-maintainer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+# 1.94 is required by the sqlx 0.9 crates in microsandbox 0.8.7's dependency tree.
+rust-version = "1.94"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -12,6 +13,7 @@ all = "warn"
 
 [dependencies]
 anyhow = "1"
+microsandbox = { version = "0.8.7", default-features = false, features = ["local", "net"] }
 openrouter-rs = "0.31"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustix = { version = "1", features = ["fs"] }

@@ -1,6 +1,6 @@
 //! Host-side agent loop: minion calls the model itself (OpenRouter) and runs
-//! each `bash` tool call in the configured sandbox. The model API key stays on
-//! the host and never enters the sandbox. The conversation (without the system
+//! each `bash` tool call in a microsandbox microVM. The model API key stays on
+//! the host and never enters the VM. The conversation (without the system
 //! message) is stored as an editable transcript at
 //! `<workdir>/.git/minion/transcript.json`; edits the model makes to that file
 //! are adopted before the next model call.
@@ -21,16 +21,16 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, rename
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::sandbox::{CommandOutput, Sandbox};
+use crate::sandbox::{CommandOutput, Executor};
 
 /// Longest tool output (in characters) sent back to the model; longer output
 /// is truncated in the middle so the start and the end both stay visible.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
 
-/// Model-editable transcript path, relative to the repository root (the
-/// sandbox working directory). It lives inside `.git` so it never shows up as
-/// a working-tree change, and the same relative path works in every sandbox
-/// backend (the container backend mounts the workspace at `/work`).
+/// Model-editable transcript path, relative to the repository root. It lives
+/// inside `.git` so it never shows up as a working-tree change. The microVM
+/// mounts the workspace at `/work`, so the same relative path works inside the
+/// VM and on the host, where minion reads and writes it directly.
 pub const TRANSCRIPT_RELATIVE_PATH: &str = ".git/minion/transcript.json";
 
 const TRANSCRIPT_TMP_FILE: &str = "transcript.json.tmp";
@@ -47,13 +47,13 @@ const REJECTION_MESSAGE_CHARS: usize = 300;
 /// prompt: a minimal loop, one `bash` tool, a model-editable transcript, and a
 /// status line after every turn.
 pub const SYSTEM_PROMPT: &str = "\
-You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you.\n\
+You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call in a Linux microVM, and appends their results. Nothing else is decided for you.\n\
 \n\
-Tool: bash. Every command runs as `bash -lc` in the repository root, which is the working directory. You can use it for reading, editing, building, testing, and git commands. A command that runs longer than its configured timeout (see the tool description, or pass timeout_s in the call) is killed. Each result shows the command, its combined stdout and stderr (truncated in the middle when very long), and its exit status.\n\
+Tool: bash. Every command runs in the microVM as `bash -lc` in the repository root, which is the working directory (`/work`, the repository workspace mounted for this attempt). You can use it for reading, editing, building, testing, and git commands. A command that runs longer than its configured timeout (see the tool description, or pass timeout_s in the call) is killed. Each result shows the command, its combined stdout and stderr (truncated in the middle when very long), and its exit status.\n\
 \n\
 Your editable context is stored in .git/minion/transcript.json, relative to the repository root. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. It is a JSON array of chat messages (each with a \"role\" and \"content\"), the conversation without the system message. Keep tool calls paired with their tool results. If your edit cannot be loaded or is rejected by the API, the previous transcript is restored and you are told why.\n\
 \n\
-After each turn the framework appends one line with the turn number, the current context size, total token counts, cost when known, and elapsed time. Make the smallest change that fixes the problem. When done, commit your work on the current branch and leave the working tree clean. Do not push; the host pushes after you finish. Reply without calling a tool to end the attempt, and briefly say what you produced and where.";
+After each turn the framework appends one line with the turn number, the current context size, total token counts, cost when known, and elapsed time. Make the smallest change that fixes the problem. When done, commit your work on the current branch and leave the working tree clean. Do not push; minion pushes from the host after you finish. Reply without calling a tool to end the attempt, and briefly say what you produced and where.";
 
 /// Runs the host agent loop for one attempt until the model replies without
 /// calling a tool. Returns the model's final reply text.
@@ -64,7 +64,7 @@ After each turn the framework appends one line with the turn number, the current
 pub async fn run_attempt(
     workdir: &Path,
     cfg: &Config,
-    sandbox: &Sandbox,
+    executor: &mut Executor<'_>,
     api_key: &str,
     task_prompt: &str,
     timeout: Duration,
@@ -158,7 +158,7 @@ pub async fn run_attempt(
         transcript.append_assistant(assistant)?;
         for call in tool_calls {
             let remaining = remaining_time(deadline, timeout)?;
-            let result = execute_tool_call(workdir, sandbox, cfg, call, remaining, turn).await;
+            let result = execute_tool_call(executor, cfg, call, remaining, turn).await;
             transcript.append_tool_result(Message::tool_response_named(
                 call.id(),
                 call.name(),
@@ -333,8 +333,7 @@ fn parse_bash_arguments(raw: &str, default_timeout_secs: u64) -> Result<BashArgu
 }
 
 async fn execute_tool_call(
-    workdir: &Path,
-    sandbox: &Sandbox,
+    executor: &mut Executor<'_>,
     cfg: &Config,
     call: &ToolCall,
     remaining: Duration,
@@ -367,7 +366,7 @@ async fn execute_tool_call(
         arguments.command.clone(),
     ];
     let started = Instant::now();
-    match sandbox.run(workdir, &argv, None, timeout).await {
+    match executor.run(&argv, None, timeout).await {
         Ok(out) => {
             let elapsed = started.elapsed();
             eprintln!(
@@ -1004,192 +1003,14 @@ fn truncate_end(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, AgentMode};
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-    use tokio::net::tcp::OwnedReadHalf;
-
-    // -----------------------------------------------------------------------
-    // Mock OpenRouter server: replays scripted replies in order.
-    // -----------------------------------------------------------------------
-
-    #[derive(Debug, Clone)]
-    struct RecordedRequest {
-        headers: BTreeMap<String, String>,
-        path: String,
-        body: Value,
-    }
-
-    #[derive(Clone)]
-    struct MockReply {
-        status: u16,
-        reason: &'static str,
-        body: Value,
-    }
-
-    impl MockReply {
-        fn ok(body: Value) -> Self {
-            Self {
-                status: 200,
-                reason: "OK",
-                body,
-            }
-        }
-
-        fn error(status: u16, reason: &'static str, body: Value) -> Self {
-            Self {
-                status,
-                reason,
-                body,
-            }
-        }
-    }
-
-    struct MockModel {
-        url: String,
-        requests: Arc<Mutex<Vec<RecordedRequest>>>,
-    }
-
-    impl MockModel {
-        async fn start(script: Vec<MockReply>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let loop_requests = Arc::clone(&requests);
-            tokio::spawn(async move {
-                let mut script = script.into_iter();
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let requests = Arc::clone(&loop_requests);
-                    let reply = script.next().unwrap_or_else(|| {
-                        MockReply::error(
-                            500,
-                            "Internal Server Error",
-                            json!({"error": {"message": "unexpected request"}}),
-                        )
-                    });
-                    tokio::spawn(async move {
-                        let (read_half, mut write_half) = stream.into_split();
-                        let mut reader = BufReader::new(read_half);
-                        let Some(request) = read_request(&mut reader).await else {
-                            return;
-                        };
-                        requests.lock().unwrap().push(request);
-                        let body = reply.body.to_string();
-                        let head = format!(
-                            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            reply.status,
-                            reply.reason,
-                            body.len()
-                        );
-                        let _ = write_half.write_all(head.as_bytes()).await;
-                        let _ = write_half.write_all(body.as_bytes()).await;
-                        let _ = write_half.shutdown().await;
-                    });
-                }
-            });
-            Self {
-                url: format!("http://{addr}"),
-                requests,
-            }
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<RecordedRequest> {
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).await.ok()? == 0 {
-            return None;
-        }
-        let mut parts = request_line.split_whitespace();
-        let _method = parts.next()?.to_string();
-        let path = parts.next()?.to_string();
-
-        let mut headers = BTreeMap::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.ok()? == 0 {
-                break;
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-            }
-        }
-        let content_length = headers
-            .get("content-length")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            reader.read_exact(&mut body).await.ok()?;
-        }
-        Some(RecordedRequest {
-            headers,
-            path,
-            body: serde_json::from_slice(&body).unwrap_or(Value::Null),
-        })
-    }
-
-    fn tool_call_reply(id: &str, name: &str, arguments: &str) -> Value {
-        json!({
-            "id": "mock",
-            "object": "chat.completion",
-            "created": 1,
-            "model": "mock",
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments}
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        })
-    }
-
-    fn text_reply(content: &str) -> Value {
-        json!({
-            "id": "mock",
-            "object": "chat.completion",
-            "created": 1,
-            "model": "mock",
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": 20,
-                "completion_tokens": 3,
-                "total_tokens": 23,
-                "prompt_tokens_details": {"cached_tokens": 4},
-                "cost": 0.0125
-            }
-        })
-    }
+    use crate::config::AgentConfig;
+    use crate::sandbox::ScriptedExecutor;
+    use crate::test_support::{MockModel, MockReply, host_executor, text_reply, tool_call_reply};
 
     fn host_config(api_url: &str) -> Config {
         Config {
             agent: AgentConfig {
                 enabled: true,
-                mode: AgentMode::Host,
                 model: Some("test/model".to_string()),
                 api_url: api_url.to_string(),
                 timeout_secs: 30,
@@ -1197,10 +1018,6 @@ mod tests {
             },
             ..Config::default()
         }
-    }
-
-    fn host_sandbox() -> Sandbox {
-        Sandbox::new(&crate::config::SandboxConfig::default(), &[]).unwrap()
     }
 
     fn error_text(err: anyhow::Error) -> String {
@@ -1456,7 +1273,9 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Loop behaviour against a mock OpenRouter server and host sandbox.
+    // Loop behaviour against a mock OpenRouter server and a scripted executor
+    // that runs bash commands on the host (the real microVM path is covered by
+    // the ignored VM tests and the engine tests).
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -1471,13 +1290,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1601,13 +1421,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1636,13 +1457,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1671,22 +1493,21 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        // A wrapper that cannot start: the sandbox run fails before bash runs.
-        let sandbox = Sandbox::new(
-            &crate::config::SandboxConfig {
-                backend: crate::config::SandboxBackend::Custom,
-                command: vec!["minion-maintainer-no-such-wrapper".to_string()],
-                ..crate::config::SandboxConfig::default()
-            },
-            &[],
-        )
-        .unwrap();
+        // A VM failure (for example a command that cannot be spawned) is
+        // reported to the model instead of failing the attempt, with the
+        // executor's full error chain.
+        let mut failing = ScriptedExecutor::new(|argv, _, _| {
+            Err(format!(
+                "failed to run {:?} in the microVM: ExecFailed(NotFound)",
+                argv[0]
+            ))
+        });
         let tmp = tempfile::tempdir().unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut Executor::Scripted(&mut failing),
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1698,10 +1519,9 @@ mod tests {
         let requests = mock.requests();
         let content = requests[1].body["messages"][3]["content"].as_str().unwrap();
         assert!(content.starts_with("bash: "), "{content}");
-        assert!(
-            content.contains("minion-maintainer-no-such-wrapper"),
-            "{content}"
-        );
+        assert!(content.contains("ExecFailed(NotFound)"), "{content}");
+        assert_eq!(failing.calls().len(), 1);
+        assert_eq!(failing.calls()[0].0, vec!["bash", "-lc", "true"]);
     }
 
     #[tokio::test]
@@ -1713,13 +1533,14 @@ mod tests {
         )])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "bad-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1749,13 +1570,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1775,13 +1597,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1823,13 +1646,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1856,13 +1680,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1890,13 +1715,14 @@ mod tests {
         .await;
         let mut cfg = host_config(&mock.url);
         cfg.agent.bash_timeout_secs = 1;
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1919,14 +1745,15 @@ mod tests {
         ))])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
         let started = Instant::now();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(1),
@@ -1963,13 +1790,14 @@ mod tests {
         .await;
         let mut cfg = host_config(&mock.url);
         cfg.agent.max_turns = 2;
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1997,13 +1825,14 @@ mod tests {
         .await;
         let mut cfg = host_config(&mock.url);
         cfg.agent.max_turns = 2;
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2030,13 +1859,14 @@ mod tests {
         }))])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2052,13 +1882,14 @@ mod tests {
     async fn missing_model_fails_before_any_request() {
         let mut cfg = host_config("http://127.0.0.1:1");
         cfg.agent.model = None;
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2578,13 +2409,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2641,13 +2473,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2695,13 +2528,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2766,13 +2600,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2833,13 +2668,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2866,13 +2702,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2911,13 +2748,14 @@ mod tests {
         .await;
         let mut cfg = host_config(&mock.url);
         cfg.agent.max_cost_usd = Some(0.01);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2963,13 +2801,14 @@ mod tests {
         // 0.004 + 0.006 stays within the budget before turn 3's tools; the final
         // reply (0.0125 more) ends the attempt successfully.
         cfg.agent.max_cost_usd = Some(0.02);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -3011,13 +2850,14 @@ mod tests {
         ])
         .await;
         let cfg = host_config(&mock.url);
-        let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = host_executor(tmp.path());
+        let mut executor = Executor::Scripted(&mut scripted);
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut executor,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -3032,5 +2872,82 @@ mod tests {
             status.contains("| cost unknown | ") && status.ends_with(" min elapsed"),
             "{status}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Real microVM: needs KVM and the microsandbox runtime (msb + libkrunfw).
+    // Run with:
+    //   sg kvm -c 'cargo test --locked --all-targets -- --ignored'
+    // -----------------------------------------------------------------------
+
+    async fn vm_session(workdir: &Path, name: &str) -> crate::sandbox::SandboxSession {
+        let cfg = crate::config::SandboxConfig {
+            image: "buildpack-deps:bookworm-scm".to_string(),
+            cpus: Some(1),
+            memory_mib: Some(512),
+        };
+        crate::sandbox::Sandbox::new(&cfg)
+            .unwrap()
+            .session(workdir, name)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn vm_bash_tool_call_edits_the_bind_mounted_workspace() {
+        let mock = MockModel::start(vec![
+            MockReply::ok(tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"test -f .git/minion/transcript.json && echo hello > out.txt && git init -q -b main && git add -A && git -c user.name=t -c user.email=t@t commit -qm vm && git log --oneline -1 > log.txt"}"#,
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = vm_session(tmp.path(), "minion-agent-vm-edit").await;
+        let mut executor = Executor::Session(&mut session);
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &mut executor,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        session.finish().await;
+
+        assert_eq!(reply, "done");
+        // The command ran inside the VM against the bind mount: the host sees
+        // the files and the commit the VM created.
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("out.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(
+            std::fs::read_to_string(tmp.path().join("log.txt"))
+                .unwrap()
+                .contains("vm")
+        );
+        let requests = mock.requests();
+        let tool_content = requests[1].body["messages"][3]["content"].as_str().unwrap();
+        assert!(
+            tool_content.contains("[exit 0,"),
+            "the bash tool call must succeed: {tool_content}"
+        );
+
+        // The transcript written by the host is visible in the VM and ends
+        // with the model's reply.
+        let disk: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(TRANSCRIPT_RELATIVE_PATH)).unwrap(),
+        )
+        .unwrap();
+        let items = disk.as_array().unwrap();
+        assert_eq!(items.last().unwrap()["content"], "done");
     }
 }

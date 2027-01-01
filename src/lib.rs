@@ -7,4 +7,6 @@ pub mod policy;
 pub mod prompt;
 pub mod sandbox;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 pub mod workspace;
