@@ -16,8 +16,8 @@ pub struct Engine {
     state: StateStore,
     sandbox: Sandbox,
     token: String,
-    /// Model API key for `agent.mode = "host"`, read at startup; never passed
-    /// into the sandbox.
+    /// Model API key for the built-in agent, read at startup; kept on the
+    /// host and never passed into a microVM.
     model_api_key: Option<String>,
     dry_run: bool,
 }

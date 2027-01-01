@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const MINIMAL_CONFIG: &str = "[github]\nowners = [\"tweedge\"]\n";
+const MINIMAL_CONFIG: &str =
+    "[github]\nowners = [\"tweedge\"]\n[sandbox]\nimage = \"buildpack-deps:bookworm-scm\"\n";
 
 /// A valid config whose API endpoint refuses connections immediately, so the
 /// first pass fails at repository resolution without touching the network.
@@ -19,10 +20,10 @@ enabled = true
 
 [agent]
 enabled = true
-trigger = "ci_failed"
+model = "test/model"
 
 [sandbox]
-backend = "host"
+image = "buildpack-deps:bookworm-scm"
 "#;
 
 fn bin() -> Command {
@@ -184,7 +185,7 @@ fn run_once_with_missing_token_exits_two_naming_the_env_var() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(
         dir.path(),
-        &format!("state_dir = \"state\"\n{MINIMAL_CONFIG}token_env = \"MINION_TEST_TOKEN\"\n"),
+        "state_dir = \"state\"\n[github]\nowners = [\"tweedge\"]\ntoken_env = \"MINION_TEST_TOKEN\"\n[sandbox]\nimage = \"buildpack-deps:bookworm-scm\"\n",
     );
 
     let output = bin()
@@ -205,7 +206,7 @@ fn run_once_with_empty_or_blank_token_exits_two() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(
         dir.path(),
-        &format!("{MINIMAL_CONFIG}token_env = \"MINION_TEST_TOKEN\"\n"),
+        "[github]\nowners = [\"tweedge\"]\ntoken_env = \"MINION_TEST_TOKEN\"\n[sandbox]\nimage = \"buildpack-deps:bookworm-scm\"\n",
     );
 
     for value in ["", "   "] {
@@ -448,7 +449,7 @@ fn signal_during_a_pass_stops_cleanly_after_the_pass() {
     );
 }
 
-const HOST_CONFIG: &str = r#"poll_interval_secs = 1
+const AGENT_CONFIG: &str = r#"poll_interval_secs = 1
 state_dir = "state"
 
 [github]
@@ -459,18 +460,17 @@ trusted_authors = ["tweedge"]
 
 [agent]
 enabled = true
-mode = "host"
 model = "test/model"
 api_url = "http://127.0.0.1:1"
 
 [sandbox]
-backend = "host"
+image = "buildpack-deps:bookworm-scm"
 "#;
 
 #[test]
-fn host_mode_with_missing_model_api_key_exits_two_naming_the_env_var() {
+fn agent_with_missing_model_api_key_exits_two_naming_the_env_var() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), HOST_CONFIG);
+    let path = write_config(dir.path(), AGENT_CONFIG);
 
     let output = bin()
         .arg("--config")
@@ -494,9 +494,9 @@ fn host_mode_with_missing_model_api_key_exits_two_naming_the_env_var() {
 }
 
 #[test]
-fn host_mode_with_blank_model_api_key_exits_two() {
+fn agent_with_blank_model_api_key_exits_two() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), HOST_CONFIG);
+    let path = write_config(dir.path(), AGENT_CONFIG);
 
     for value in ["", "   "] {
         let output = bin()
@@ -523,11 +523,11 @@ fn host_mode_with_blank_model_api_key_exits_two() {
 }
 
 #[test]
-fn host_mode_uses_configured_api_key_env_name() {
+fn agent_uses_configured_api_key_env_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(
         dir.path(),
-        &HOST_CONFIG.replace(
+        &AGENT_CONFIG.replace(
             "model = \"test/model\"\n",
             "model = \"test/model\"\napi_key_env = \"MINION_TEST_MODEL_KEY\"\n",
         ),
@@ -552,9 +552,9 @@ fn host_mode_uses_configured_api_key_env_name() {
 }
 
 #[test]
-fn host_mode_with_model_api_key_reaches_repository_resolution() {
+fn agent_with_model_api_key_reaches_repository_resolution() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), HOST_CONFIG);
+    let path = write_config(dir.path(), AGENT_CONFIG);
 
     let output = bin()
         .arg("--config")
@@ -569,9 +569,9 @@ fn host_mode_with_model_api_key_reaches_repository_resolution() {
 }
 
 #[test]
-fn host_mode_dry_run_does_not_require_model_api_key() {
+fn agent_dry_run_does_not_require_model_api_key() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), HOST_CONFIG);
+    let path = write_config(dir.path(), AGENT_CONFIG);
 
     let output = bin()
         .arg("--config")
@@ -587,11 +587,11 @@ fn host_mode_dry_run_does_not_require_model_api_key() {
 }
 
 #[test]
-fn host_mode_without_model_exits_two_naming_the_config_key() {
+fn agent_without_model_exits_two_naming_the_config_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(
         dir.path(),
-        &HOST_CONFIG.replace("model = \"test/model\"\n", ""),
+        &AGENT_CONFIG.replace("model = \"test/model\"\n", ""),
     );
 
     let output = bin()
@@ -606,6 +606,101 @@ fn host_mode_without_model_exits_two_naming_the_config_key() {
     assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
     let err = stderr(&output);
     assert!(err.contains("agent.model"), "stderr: {err}");
+}
+
+#[test]
+fn missing_sandbox_image_exits_two_naming_the_config_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &AGENT_CONFIG.replace("[sandbox]\nimage = \"buildpack-deps:bookworm-scm\"\n", ""),
+    );
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .arg("--dry-run")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("sandbox.image"), "stderr: {err}");
+}
+
+#[test]
+fn removed_agent_mode_and_sandbox_backend_are_rejected() {
+    for (old_line, field) in [
+        ("mode = \"host\"\n", "mode"),
+        ("mode = \"external\"\n", "mode"),
+        ("command = [\"opencode\"]\n", "command"),
+        ("env = [\"EXTRA\"]\n", "env"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            &AGENT_CONFIG.replace(
+                "model = \"test/model\"\n",
+                &format!("model = \"test/model\"\n{old_line}"),
+            ),
+        );
+        let output = bin()
+            .arg("--config")
+            .arg(&path)
+            .arg("run")
+            .arg("--once")
+            .arg("--dry-run")
+            .env("MINION_TEST_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "line {old_line:?}: stderr: {}",
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(err.contains("unknown field"), "line {old_line:?}: {err}");
+        assert!(err.contains(field), "line {old_line:?}: {err}");
+    }
+
+    for (old_line, field) in [
+        ("backend = \"host\"\n", "backend"),
+        ("backend = \"container\"\n", "backend"),
+        ("backend = \"custom\"\n", "backend"),
+        ("runtime = \"docker\"\n", "runtime"),
+        ("extra_args = []\n", "extra_args"),
+        ("command = [\"wrap\"]\n", "command"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            &AGENT_CONFIG.replace(
+                "image = \"buildpack-deps:bookworm-scm\"\n",
+                &format!("image = \"buildpack-deps:bookworm-scm\"\n{old_line}"),
+            ),
+        );
+        let output = bin()
+            .arg("--config")
+            .arg(&path)
+            .arg("run")
+            .arg("--once")
+            .arg("--dry-run")
+            .env("MINION_TEST_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "line {old_line:?}: stderr: {}",
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(err.contains("unknown field"), "line {old_line:?}: {err}");
+        assert!(err.contains(field), "line {old_line:?}: {err}");
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use crate::config::{AgentMode, Config};
+use crate::config::Config;
 use crate::github::PullRequest;
 use crate::host_agent;
 use crate::prompt::build_prompt;
-use crate::sandbox::{CommandOutput, Sandbox, prompt_argv};
+use crate::sandbox::{CommandOutput, Executor, Sandbox, next_sandbox_name};
 use crate::workspace::Workspace;
 
 /// How much of the failing command's stderr/stdout tail goes into feedback.
@@ -130,6 +130,8 @@ pub async fn run_attempts(
     }
 }
 
+/// Runs one attempt in a fresh microVM bound to the workspace. The session is
+/// always finished afterwards, on every outcome.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_attempt(
     workspace: &Workspace,
@@ -143,40 +145,50 @@ async fn run_one_attempt(
     previous_feedback: Option<&str>,
     timeout: Duration,
 ) -> AttemptOutcome {
+    let name = next_sandbox_name();
+    let mut session = match sandbox.session(workspace.path(), &name).await {
+        Ok(session) => session,
+        Err(err) => return AttemptOutcome::Retry(format!("failed to start microVM: {err:#}")),
+    };
+    let outcome = run_session_attempt(
+        workspace,
+        pr,
+        cfg,
+        &mut Executor::Session(&mut session),
+        token,
+        api_key,
+        instructions,
+        attempt,
+        previous_feedback,
+        timeout,
+    )
+    .await;
+    session.finish().await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_attempt(
+    workspace: &Workspace,
+    pr: &PullRequest,
+    cfg: &Config,
+    executor: &mut Executor<'_>,
+    token: &str,
+    api_key: Option<&str>,
+    instructions: Option<&str>,
+    attempt: u32,
+    previous_feedback: Option<&str>,
+    timeout: Duration,
+) -> AttemptOutcome {
     let prompt = build_prompt(pr, instructions, attempt, previous_feedback);
 
-    match cfg.agent.mode {
-        AgentMode::Host => {
-            let Some(api_key) = api_key else {
-                return AttemptOutcome::Retry("host agent API key not configured".to_string());
-            };
-            if let Err(err) =
-                host_agent::run_attempt(workspace.path(), cfg, sandbox, api_key, &prompt, timeout)
-                    .await
-            {
-                return AttemptOutcome::Retry(format!("host agent failed: {err:#}"));
-            }
-        }
-        AgentMode::External => {
-            let (argv, stdin) = prompt_argv(&cfg.agent.command, &prompt);
-
-            match sandbox
-                .run(workspace.path(), &argv, stdin.as_deref(), timeout)
-                .await
-            {
-                Err(err) => return AttemptOutcome::Retry(format!("agent failed to run: {err:#}")),
-                Ok(out) if out.timed_out => {
-                    return AttemptOutcome::Retry(with_output_tail("agent timed out", &out));
-                }
-                Ok(out) if !out.success => {
-                    return AttemptOutcome::Retry(with_output_tail(
-                        &format!("agent exited with code {:?}", out.exit_code),
-                        &out,
-                    ));
-                }
-                Ok(_) => {}
-            }
-        }
+    let Some(api_key) = api_key else {
+        return AttemptOutcome::Retry("model API key not configured".to_string());
+    };
+    if let Err(err) =
+        host_agent::run_attempt(workspace.path(), cfg, executor, api_key, &prompt, timeout).await
+    {
+        return AttemptOutcome::Retry(format!("agent failed: {err:#}"));
     }
 
     let new_head = match workspace.new_head().await {
@@ -186,10 +198,7 @@ async fn run_one_attempt(
     };
 
     if !cfg.agent.verify_command.is_empty() {
-        match sandbox
-            .run(workspace.path(), &cfg.agent.verify_command, None, timeout)
-            .await
-        {
+        match executor.run(&cfg.agent.verify_command, None, timeout).await {
             Err(err) => {
                 return AttemptOutcome::Retry(format!("verification failed to run: {err:#}"));
             }
@@ -259,12 +268,18 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, SandboxBackend, SandboxConfig};
+    use crate::config::{AgentConfig, SandboxConfig};
     use crate::github::CheckContext;
+    use crate::sandbox::Sandbox;
+    use crate::test_support::{MockModel, MockReply, text_reply, tool_call_reply};
     use crate::workspace::{CloneOptions, cleanup, clone_pr};
+    use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::process::Output;
     use tempfile::TempDir;
+
+    /// Image with bash and git, used by the VM-backed tests.
+    const VM_TEST_IMAGE: &str = "buildpack-deps:bookworm-scm";
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -411,217 +426,51 @@ mod tests {
         }
     }
 
-    fn custom_sandbox() -> Sandbox {
-        Sandbox::new(
-            &SandboxConfig {
-                backend: SandboxBackend::Custom,
-                command: strings(&["sh", "-c", "exec \"$@\"", "wrap"]),
-                ..SandboxConfig::default()
-            },
-            &[],
-        )
+    fn vm_sandbox() -> Sandbox {
+        Sandbox::new(&SandboxConfig {
+            image: VM_TEST_IMAGE.to_string(),
+            cpus: Some(1),
+            memory_mib: Some(512),
+        })
         .unwrap()
     }
 
-    fn config_with(command: &[&str], max_attempts: u32) -> Config {
+    fn config_with(api_url: &str, max_attempts: u32) -> Config {
         Config {
             agent: AgentConfig {
                 enabled: true,
-                command: strings(command),
+                model: Some("test/model".to_string()),
+                api_url: api_url.to_string(),
                 max_attempts,
                 timeout_secs: 30,
                 ..AgentConfig::default()
+            },
+            sandbox: SandboxConfig {
+                image: VM_TEST_IMAGE.to_string(),
+                ..SandboxConfig::default()
             },
             ..Config::default()
         }
     }
 
-    #[tokio::test]
-    async fn succeeds_on_first_attempt_and_pushes() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "echo change >> file.txt && git add file.txt && git commit -qm fix",
-            ],
-            3,
-        );
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
-        assert_ne!(local_head, fx.head_oid);
-        assert_eq!(
-            result,
-            AgentResult {
-                outcome: AgentOutcome::Succeeded {
-                    new_head: local_head.clone()
-                },
-                attempts_used: 1,
-                attempts_this_run: 1,
-            }
-        );
-        assert_eq!(fx.bare_ref(&fx.branch), local_head);
-        cleanup(ws);
+    fn bash_reply(id: &str, command: &str) -> Value {
+        tool_call_reply(id, "bash", &json!({"command": command}).to_string())
     }
 
-    #[tokio::test]
-    async fn fails_once_then_succeeds_with_second_attempt() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "if [ -f .marker ]; then echo ok >> file.txt && git add file.txt && git commit -qm fix; else touch .marker; exit 1; fi",
-            ],
-            3,
-        );
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
-        assert_eq!(
-            result,
-            AgentResult {
-                outcome: AgentOutcome::Succeeded {
-                    new_head: local_head.clone()
-                },
-                attempts_used: 2,
-                attempts_this_run: 2,
-            }
-        );
-        assert_eq!(fx.bare_ref(&fx.branch), local_head);
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn fails_when_agent_never_commits() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let cfg = config_with(&["sh", "-c", "true"], 2);
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        assert_eq!(result.attempts_used, 2);
-        assert_eq!(result.attempts_this_run, 2);
-        match result.outcome {
-            AgentOutcome::Failed { last_error } => {
-                assert!(last_error.contains("no new commit"), "{last_error}");
-                assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
-            }
-            other => panic!("expected failure, got {other:?}"),
-        }
-        assert_eq!(fx.bare_ref(&fx.branch), fx.head_oid);
-        assert_eq!(git_ok(ws.path(), &["rev-parse", "HEAD"]), fx.head_oid);
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn fails_when_verification_command_fails() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let mut cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "echo change >> file.txt && git add file.txt && git commit -qm fix",
-            ],
-            1,
-        );
-        cfg.agent.verify_command = strings(&["sh", "-c", "echo broken >&2; exit 7"]);
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        assert_eq!(result.attempts_used, 1);
-        assert_eq!(result.attempts_this_run, 1);
-        match result.outcome {
-            AgentOutcome::Failed { last_error } => {
-                assert!(
-                    last_error.contains("verification command exited with code Some(7)"),
-                    "{last_error}"
-                );
-                assert!(last_error.contains("broken"), "{last_error}");
-            }
-            other => panic!("expected failure, got {other:?}"),
-        }
-        assert_eq!(fx.bare_ref(&fx.branch), fx.head_oid);
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn verification_passes_after_agent_commit() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let mut cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "echo change >> file.txt && git add file.txt && git commit -qm fix",
-            ],
-            2,
-        );
-        cfg.agent.verify_command = strings(&["sh", "-c", "grep -q change file.txt"]);
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        assert!(matches!(result.outcome, AgentOutcome::Succeeded { .. }));
-        assert_eq!(result.attempts_used, 1);
-        assert_eq!(result.attempts_this_run, 1);
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn push_failure_is_terminal_and_not_retried() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "echo change >> file.txt && git add file.txt && git commit -qm fix",
-            ],
-            3,
-        );
-        let sandbox = custom_sandbox();
-        std::fs::remove_dir_all(&fx.bare).unwrap();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        assert_eq!(result.attempts_used, 1);
-        assert_eq!(result.attempts_this_run, 1);
-        match result.outcome {
-            AgentOutcome::Failed { last_error } => {
-                assert!(last_error.contains("push"), "{last_error}");
-            }
-            other => panic!("expected failure, got {other:?}"),
-        }
-        cleanup(ws);
-    }
+    // -----------------------------------------------------------------------
+    // Tests that need no microVM.
+    // -----------------------------------------------------------------------
 
     #[tokio::test]
     async fn prior_attempts_at_limit_runs_no_attempts() {
         let fx = Fixture::new();
         let ws = fx.clone().await;
-        // This command would succeed if it ever ran.
-        let cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "echo change >> file.txt && git add file.txt && git commit -qm fix",
-            ],
-            2,
-        );
-        let sandbox = custom_sandbox();
+        // The model server is unreachable: no request is ever made because no
+        // attempt runs.
+        let cfg = config_with("http://127.0.0.1:1", 2);
+        let sandbox = vm_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 2).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 2).await;
 
         assert_eq!(
             result,
@@ -634,104 +483,6 @@ mod tests {
             }
         );
         assert_eq!(fx.bare_ref(&fx.branch), fx.head_oid);
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn prior_attempts_resumes_numbering_and_counts_this_run() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        // No `{prompt}` token: the prompt arrives on stdin and is committed so
-        // the test can inspect it afterwards.
-        let cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "cat > prompt.txt && git add prompt.txt && git commit -qm fix",
-            ],
-            2,
-        );
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 1).await;
-
-        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
-        assert_eq!(
-            result,
-            AgentResult {
-                outcome: AgentOutcome::Succeeded {
-                    new_head: local_head.clone()
-                },
-                attempts_used: 2,
-                attempts_this_run: 1,
-            }
-        );
-        assert_eq!(fx.bare_ref(&fx.branch), local_head);
-        let prompt = std::fs::read_to_string(ws.path().join("prompt.txt")).unwrap();
-        assert!(prompt.contains("Attempt 2."), "{prompt}");
-        assert!(!prompt.contains("Attempt 1."), "{prompt}");
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn failed_attempt_feedback_reaches_the_next_prompt() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        // Commit the prompt on every attempt; verification fails once (while
-        // creating .verified), then passes.
-        let mut cfg = config_with(
-            &[
-                "sh",
-                "-c",
-                "cat > prompt.txt && echo change >> file.txt && git add prompt.txt file.txt && git commit -qm fix",
-            ],
-            2,
-        );
-        cfg.agent.verify_command = strings(&[
-            "sh",
-            "-c",
-            "test -f .verified || { touch .verified; exit 1; }",
-        ]);
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
-        assert_eq!(
-            result,
-            AgentResult {
-                outcome: AgentOutcome::Succeeded {
-                    new_head: local_head.clone()
-                },
-                attempts_used: 2,
-                attempts_this_run: 2,
-            }
-        );
-        let prompt = std::fs::read_to_string(ws.path().join("prompt.txt")).unwrap();
-        assert!(
-            prompt.contains("Attempt 1 failed: verification command exited with code Some(1)"),
-            "{prompt}"
-        );
-        cleanup(ws);
-    }
-
-    #[tokio::test]
-    async fn agent_timeout_is_reported_and_retried() {
-        let fx = Fixture::new();
-        let ws = fx.clone().await;
-        let mut cfg = config_with(&["sh", "-c", "sleep 5"], 1);
-        cfg.agent.timeout_secs = 1;
-        let sandbox = custom_sandbox();
-
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
-
-        assert_eq!(result.attempts_used, 1);
-        match result.outcome {
-            AgentOutcome::Failed { last_error } => {
-                assert!(last_error.contains("agent timed out"), "{last_error}");
-            }
-            other => panic!("expected failure, got {other:?}"),
-        }
         cleanup(ws);
     }
 
@@ -800,5 +551,368 @@ mod tests {
             with_output_tail("agent exited with code Some(1)", &out),
             "agent exited with code Some(1)\nboom"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // MicroVM-backed tests: need KVM and the microsandbox runtime (msb and
+    // libkrunfw). Run with:
+    //   sg kvm -c 'cargo test --locked --all-targets -- --ignored'
+    // Every attempt boots a real VM from VM_TEST_IMAGE and runs the model's
+    // bash tool calls inside it through the bind-mounted workspace.
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn succeeds_on_first_attempt_and_pushes() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply(
+                "call-1",
+                "echo change >> file.txt && git add file.txt && git commit -qm fix",
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = config_with(&mock.url, 3);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(local_head, fx.head_oid);
+        assert_eq!(
+            result,
+            AgentResult {
+                outcome: AgentOutcome::Succeeded {
+                    new_head: local_head.clone()
+                },
+                attempts_used: 1,
+                attempts_this_run: 1,
+            }
+        );
+        assert_eq!(fx.bare_ref(&fx.branch), local_head);
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn fails_once_then_succeeds_with_second_attempt() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let command = "if [ -f .marker ]; then echo ok >> file.txt && git add file.txt && git commit -qm fix; else touch .marker; exit 1; fi";
+        let mock = MockModel::start(vec![
+            // Attempt 1: the command fails in the VM and no commit is made.
+            MockReply::ok(bash_reply("call-1", command)),
+            MockReply::ok(text_reply("not yet")),
+            // Attempt 2: the marker persists in the workspace; the commit is made.
+            MockReply::ok(bash_reply("call-2", command)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = config_with(&mock.url, 3);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            result,
+            AgentResult {
+                outcome: AgentOutcome::Succeeded {
+                    new_head: local_head.clone()
+                },
+                attempts_used: 2,
+                attempts_this_run: 2,
+            }
+        );
+        assert_eq!(fx.bare_ref(&fx.branch), local_head);
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn fails_when_agent_never_commits() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(text_reply("nothing to do")),
+            MockReply::ok(text_reply("nothing to do")),
+        ])
+        .await;
+        let cfg = config_with(&mock.url, 2);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        assert_eq!(result.attempts_used, 2);
+        assert_eq!(result.attempts_this_run, 2);
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(last_error.contains("no new commit"), "{last_error}");
+                assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert_eq!(fx.bare_ref(&fx.branch), fx.head_oid);
+        assert_eq!(git_ok(ws.path(), &["rev-parse", "HEAD"]), fx.head_oid);
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn fails_when_verification_command_fails() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply(
+                "call-1",
+                "echo change >> file.txt && git add file.txt && git commit -qm fix",
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let mut cfg = config_with(&mock.url, 1);
+        cfg.agent.verify_command = strings(&["sh", "-c", "echo broken >&2; exit 7"]);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        assert_eq!(result.attempts_used, 1);
+        assert_eq!(result.attempts_this_run, 1);
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(
+                    last_error.contains("verification command exited with code Some(7)"),
+                    "{last_error}"
+                );
+                assert!(last_error.contains("broken"), "{last_error}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert_eq!(fx.bare_ref(&fx.branch), fx.head_oid);
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn verification_passes_after_agent_commit() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply(
+                "call-1",
+                "echo change >> file.txt && git add file.txt && git commit -qm fix",
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let mut cfg = config_with(&mock.url, 2);
+        cfg.agent.verify_command = strings(&["sh", "-c", "grep -q change file.txt"]);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        assert!(matches!(result.outcome, AgentOutcome::Succeeded { .. }));
+        assert_eq!(result.attempts_used, 1);
+        assert_eq!(result.attempts_this_run, 1);
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn push_failure_is_terminal_and_not_retried() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply(
+                "call-1",
+                "echo change >> file.txt && git add file.txt && git commit -qm fix",
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = config_with(&mock.url, 3);
+        let sandbox = vm_sandbox();
+        std::fs::remove_dir_all(&fx.bare).unwrap();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        assert_eq!(result.attempts_used, 1);
+        assert_eq!(result.attempts_this_run, 1);
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(last_error.contains("push"), "{last_error}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn prior_attempts_resumes_numbering_and_counts_this_run() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply(
+                "call-1",
+                "echo change >> file.txt && git add file.txt && git commit -qm fix",
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = config_with(&mock.url, 2);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 1).await;
+
+        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            result,
+            AgentResult {
+                outcome: AgentOutcome::Succeeded {
+                    new_head: local_head.clone()
+                },
+                attempts_used: 2,
+                attempts_this_run: 1,
+            }
+        );
+        assert_eq!(fx.bare_ref(&fx.branch), local_head);
+        let requests = mock.requests();
+        let prompt = requests[0].body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(prompt.contains("Attempt 2."), "{prompt}");
+        assert!(!prompt.contains("Attempt 1."), "{prompt}");
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn failed_attempt_feedback_reaches_the_next_prompt() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let commit = "echo change >> file.txt && git add file.txt && git commit -qm fix";
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply("call-1", commit)),
+            MockReply::ok(text_reply("done")),
+            MockReply::ok(bash_reply("call-2", commit)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        // Verification fails once (while creating .verified in the VM's
+        // bind-mounted workspace), then passes.
+        let mut cfg = config_with(&mock.url, 2);
+        cfg.agent.verify_command = strings(&[
+            "sh",
+            "-c",
+            "test -f .verified || { touch .verified; exit 1; }",
+        ]);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            result,
+            AgentResult {
+                outcome: AgentOutcome::Succeeded {
+                    new_head: local_head.clone()
+                },
+                attempts_used: 2,
+                attempts_this_run: 2,
+            }
+        );
+        let requests = mock.requests();
+        let second_prompt = requests[2].body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            second_prompt
+                .contains("Attempt 1 failed: verification command exited with code Some(1)"),
+            "{second_prompt}"
+        );
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn agent_timeout_is_reported_and_retried() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![
+            MockReply::ok(bash_reply("call-1", "sleep 5")),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let mut cfg = config_with(&mock.url, 1);
+        cfg.agent.timeout_secs = 1;
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        assert_eq!(result.attempts_used, 1);
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(last_error.contains("host agent timed out"), "{last_error}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn missing_api_key_fails_attempt_without_starting_the_model() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![MockReply::ok(text_reply("done"))]).await;
+        let cfg = config_with(&mock.url, 1);
+        let sandbox = vm_sandbox();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
+
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(
+                    last_error.contains("model API key not configured"),
+                    "{last_error}"
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert!(mock.requests().is_empty());
+        cleanup(ws);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KVM and a microsandbox runtime"]
+    async fn microvm_start_failure_is_retried_with_feedback() {
+        let fx = Fixture::new();
+        let ws = fx.clone().await;
+        let mock = MockModel::start(vec![MockReply::ok(text_reply("done"))]).await;
+        let mut cfg = config_with(&mock.url, 1);
+        // Not a real image reference: booting the microVM fails before any
+        // command or model request runs.
+        cfg.sandbox.image = "Invalid Image Reference!!".to_string();
+        let sandbox = Sandbox::new(&cfg.sandbox).unwrap();
+
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", Some("test-key"), 0).await;
+
+        match result.outcome {
+            AgentOutcome::Failed { last_error } => {
+                assert!(
+                    last_error.contains("failed to start microVM"),
+                    "{last_error}"
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert!(mock.requests().is_empty());
+        assert_eq!(git_ok(ws.path(), &["rev-parse", "HEAD"]), fx.head_oid);
+        cleanup(ws);
     }
 }

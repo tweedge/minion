@@ -4,6 +4,9 @@ name: release
 # an SBOM. `scripts/install.sh` downloads an archive and verifies it against
 # the release's SHA256SUMS.
 #
+# Targets are the glibc Linux ones: the microsandbox SDK's local runtime
+# needs glibc and the host's msb + libkrunfw, so the binary is not static musl.
+#
 #   git tag v0.1.0 && git push origin v0.1.0            # stable
 #   git tag v0.1.1-beta && git push origin v0.1.1-beta  # prerelease
 #
@@ -26,9 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,24 +46,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-
-      # The musl targets link the C parts of ring (the TLS crypto provider),
-      # which need a musl-targeted C compiler. Ubuntu's musl-tools provides
-      # musl-gcc and the x86_64 link; the aarch64 target is built on an ARM
-      # runner so its musl-gcc is native too.
-      - name: Install musl toolchain
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          triple="${TARGET%-unknown-linux-musl}-linux-musl-gcc"
-          # Ubuntu already ships musl-gcc and the target-named link; only add
-          # the alias if the package did not provide it.
-          if [ ! -e "/usr/bin/${triple}" ]; then
-            sudo ln -s /usr/bin/musl-gcc "/usr/bin/${triple}"
-          fi
-        env:
-          TARGET: ${{ matrix.target }}
 
       # Version check: the tag must match Cargo.toml so the installer's default
       # version and the published release never disagree.

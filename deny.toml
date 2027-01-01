@@ -6,6 +6,20 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Unmaintained (not vulnerable) crates pulled in by the microsandbox SDK's
+# dependency tree; nothing in minion calls them directly and there is no
+# patched release to move to yet. Remove an entry once microsandbox stops
+# depending on it.
+ignore = [
+  # microsandbox and microsandbox-image: OCI layer extraction.
+  "RUSTSEC-2026-0440", # astral-tokio-tar
+  # age -> i18n-config: localized error messages.
+  "RUSTSEC-2026-0374", # basic-toml
+  # microsandbox-filesystem and msb_krun: VM snapshot encoding.
+  "RUSTSEC-2025-0141", # bincode
+  # microsandbox and its sibling crates: timestamps.
+  "RUSTSEC-2026-0543", # chrono
+]
 
 [licenses]
 version = 2
@@ -18,6 +32,11 @@ allow = [
   "Unlicense",
   "CDLA-Permissive-2.0",
   "Unicode-3.0",
+  # Added with the microsandbox SDK dependency tree.
+  "BSD-2-Clause", # zstd-sys
+  "CC0-1.0",      # notify
+  "MPL-2.0",      # option-ext
+  "Zlib",         # const_format, foldhash, zlib-rs, and others
 ]
 
 [bans]

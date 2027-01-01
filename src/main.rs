@@ -1,10 +1,14 @@
+// The microsandbox SDK's async calls make deep future types; the binary's
+// top-level future needs a larger query depth limit to compile.
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::bail;
 
-use minion_maintainer::config::{self, AgentMode, Config};
+use minion_maintainer::config::{self, Config};
 use minion_maintainer::engine::Engine;
 use minion_maintainer::github::Github;
 use minion_maintainer::sandbox::Sandbox;
@@ -124,29 +128,15 @@ fn read_token(name: &str) -> anyhow::Result<String> {
     }
 }
 
-/// The model API key is only needed for the built-in host agent, and never in
-/// a dry run (which does not call the model). It is read here and kept in
-/// memory; it is never added to the sandbox environment.
+/// The model API key is only needed when the agent is enabled, and never in a
+/// dry run (which does not call the model). It is read here and kept in
+/// memory on the host; it is never passed into a microVM.
 fn read_model_api_key(cfg: &Config, dry_run: bool) -> anyhow::Result<Option<String>> {
-    if !dry_run && cfg.agent.enabled && cfg.agent.mode == AgentMode::Host {
+    if !dry_run && cfg.agent.enabled {
         Ok(Some(read_token(&cfg.agent.api_key_env)?))
     } else {
         Ok(None)
     }
-}
-
-/// The container sandbox only sees `agent.env` names, and never the variable
-/// holding the GitHub token, even when it is listed there. In host mode the
-/// model API key variable is excluded too, so the key never enters the sandbox.
-fn sandbox_env_allowlist(
-    env: &[String],
-    token_env: &str,
-    model_api_key_env: Option<&str>,
-) -> Vec<String> {
-    env.iter()
-        .filter(|name| name.as_str() != token_env && model_api_key_env != Some(name.as_str()))
-        .cloned()
-        .collect()
 }
 
 fn build_engine(config_path: Option<PathBuf>, dry_run: bool) -> anyhow::Result<(Engine, Duration)> {
@@ -158,10 +148,7 @@ fn build_engine(config_path: Option<PathBuf>, dry_run: bool) -> anyhow::Result<(
     let token = read_token(&cfg.github.token_env)?;
     let model_api_key = read_model_api_key(&cfg, dry_run)?;
     let state = StateStore::open(&cfg.resolved_state_dir())?;
-    let model_api_key_env = (cfg.agent.enabled && cfg.agent.mode == AgentMode::Host)
-        .then_some(cfg.agent.api_key_env.as_str());
-    let allowlist = sandbox_env_allowlist(&cfg.agent.env, &cfg.github.token_env, model_api_key_env);
-    let sandbox = Sandbox::new(&cfg.sandbox, &allowlist)?;
+    let sandbox = Sandbox::new(&cfg.sandbox)?;
     let gh = Github::new(&cfg.github.api_url, token.clone())?;
     let poll_interval = Duration::from_secs(cfg.poll_interval_secs);
     let engine = Engine::new(cfg, gh, state, sandbox, token, model_api_key, dry_run);
@@ -250,44 +237,5 @@ impl Shutdown {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sandbox_env_allowlist_never_includes_the_token_variable() {
-        let env = vec![
-            "ANTHROPIC_API_KEY".to_string(),
-            "GITHUB_TOKEN".to_string(),
-            "EXTRA".to_string(),
-        ];
-        assert_eq!(
-            sandbox_env_allowlist(&env, "GITHUB_TOKEN", None),
-            vec!["ANTHROPIC_API_KEY".to_string(), "EXTRA".to_string()]
-        );
-        assert!(
-            sandbox_env_allowlist(&env, "OTHER_TOKEN", None).contains(&"GITHUB_TOKEN".to_string())
-        );
-        assert!(sandbox_env_allowlist(&[], "GITHUB_TOKEN", None).is_empty());
-    }
-
-    #[test]
-    fn sandbox_env_allowlist_excludes_the_model_api_key_variable_in_host_mode() {
-        let env = vec![
-            "ANTHROPIC_API_KEY".to_string(),
-            "OPENROUTER_API_KEY".to_string(),
-            "EXTRA".to_string(),
-        ];
-        assert_eq!(
-            sandbox_env_allowlist(&env, "GITHUB_TOKEN", Some("OPENROUTER_API_KEY")),
-            vec!["ANTHROPIC_API_KEY".to_string(), "EXTRA".to_string()]
-        );
-        assert_eq!(
-            sandbox_env_allowlist(&env, "GITHUB_TOKEN", Some("MY_MODEL_KEY")),
-            env
-        );
     }
 }

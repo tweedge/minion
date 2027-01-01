@@ -6,8 +6,8 @@
 # The archive and the release's SHA256SUMS are both downloaded, and the archive
 # is verified before it is unpacked. Nothing is piped into a shell.
 #
-# Linux only: the helper is a Linux service. The agent it runs can live in any
-# container image or VM wrapper you configure under [sandbox].
+# Linux only: the helper is a Linux service and runs the agent in microsandbox
+# microVMs (KVM and the microsandbox runtime are required at run time).
 set -eu
 
 VERSION="${MINION_VERSION:-v0.1.0}"
@@ -18,8 +18,8 @@ REPO="${MINION_REPO:-tweedge/minion}"
 BASE_URL="${MINION_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) TARGET=x86_64-unknown-linux-musl ;;
-  Linux-aarch64 | Linux-arm64) TARGET=aarch64-unknown-linux-musl ;;
+  Linux-x86_64) TARGET=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64 | Linux-arm64) TARGET=aarch64-unknown-linux-gnu ;;
   *)
     echo "unsupported platform: $(uname -s)-$(uname -m) (minion runs on Linux)" >&2
     exit 1
