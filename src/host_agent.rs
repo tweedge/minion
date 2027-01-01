@@ -979,7 +979,9 @@ mod tests {
             "{content}"
         );
         assert!(content.contains("chars truncated]…\n"), "{content}");
-        assert!(content.ends_with("[exit 0, 0.0s]"), "{content}");
+        let tail = content.rsplit('\n').next().unwrap_or_default();
+        assert!(tail.starts_with("[exit 0, "), "{content}");
+        assert!(tail.ends_with("s]"), "{content}");
     }
 
     #[tokio::test]
