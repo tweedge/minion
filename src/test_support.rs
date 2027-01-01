@@ -195,6 +195,11 @@ pub fn host_executor(workdir: &Path) -> ScriptedExecutor {
     ScriptedExecutor::new(move |argv, stdin, timeout| run_host_command(&dir, argv, stdin, timeout))
 }
 
+/// How long to wait for output pipes to reach EOF after the child is gone; a
+/// grandchild that inherited the pipes is left behind instead of hanging the
+/// test.
+const READER_GRACE: Duration = Duration::from_secs(1);
+
 fn run_host_command(
     dir: &Path,
     argv: &[String],
@@ -229,21 +234,25 @@ fn run_host_command(
     let stderr_thread = std::thread::spawn(move || read_pipe(stderr_pipe));
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    let waited = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break Ok(Some(status)),
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(err) => return Err(format!("failed to wait for {program:?}: {err}")),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("failed to wait for {program:?}: {err}"));
+            }
         }
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    match status {
+    let stdout = join_with_grace(stdout_thread, READER_GRACE);
+    let stderr = join_with_grace(stderr_thread, READER_GRACE);
+    match waited? {
         Some(status) => Ok(CommandOutput {
             exit_code: status.code(),
             success: status.success(),
@@ -255,8 +264,97 @@ fn run_host_command(
     }
 }
 
+/// Joins a pipe reader thread, giving up after `grace` (the thread is
+/// detached, not waited for, if a descendant still holds the pipe open).
+fn join_with_grace(handle: std::thread::JoinHandle<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + grace;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.join().unwrap_or_default()
+}
+
 fn read_pipe(mut pipe: impl std::io::Read) -> Vec<u8> {
     let mut buffer = Vec::new();
     let _ = pipe.read_to_end(&mut buffer);
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn host_command_captures_output_and_exit_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_host_command(
+            tmp.path(),
+            &strings(&["sh", "-c", "pwd; echo err >&2; exit 3"]),
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, Some(3));
+        assert!(!out.success);
+        assert!(!out.timed_out);
+        assert_eq!(
+            out.stdout.trim(),
+            std::fs::canonicalize(tmp.path()).unwrap().to_string_lossy()
+        );
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[test]
+    fn host_command_delivers_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_host_command(
+            tmp.path(),
+            &strings(&["sh", "-c", "cat"]),
+            Some("abc"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.stdout, "abc");
+    }
+
+    #[test]
+    fn host_command_timeout_returns_promptly_even_with_a_grandchild_holding_pipes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let out = run_host_command(
+            tmp.path(),
+            &strings(&["sh", "-c", "sleep 5 & wait"]),
+            None,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(out.timed_out, "{out:?}");
+        assert!(!out.success, "{out:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed out command took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn host_command_spawn_failure_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_host_command(
+            tmp.path(),
+            &strings(&["minion-maintainer-no-such-program"]),
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("minion-maintainer-no-such-program"), "{err}");
+    }
 }

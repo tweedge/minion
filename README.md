@@ -9,7 +9,7 @@ Only one agent job runs at a time, so each repository has at most one pull reque
 - Linux on x86_64 or aarch64 with KVM: `/dev/kvm` must be available to the user running minion (for example, membership in the `kvm` group).
 - The microsandbox host runtime, `msb` plus `libkrunfw`, installed in `~/.microsandbox` (the default) or pointed at by `MSB_HOME` / `MSB_PATH` / `MSB_LIBKRUNFW_PATH`. The microsandbox installer sets this up.
 - An OCI image for `sandbox.image` that contains `bash`, `git`, and the project toolchain the agent needs. `buildpack-deps:bookworm-scm` is a small starting point; a project-specific image (`cargo`, Node, Python, ...) usually works better. The image is pulled on first use and cached by microsandbox.
-- For the model: `agent.model` and the API key in the environment variable named by `agent.api_key_env` (unless the agent is disabled or `--dry-run` is used).
+- For the model: `agent.model` (required by config validation whenever the agent is enabled, in every run including `--dry-run`) and, for any run that is not `--dry-run`, the API key in the environment variable named by `agent.api_key_env` (when the agent is enabled).
 - To build: a C compiler and `make` (for `ring` and, via `openrouter-rs`, `aws-lc-sys`).
 
 ## How a pass works
