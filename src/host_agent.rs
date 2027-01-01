@@ -162,7 +162,7 @@ fn bash_tool(default_timeout_secs: u64) -> Tool {
                 },
                 "timeout_s": {
                     "type": "integer",
-                    "description": "Seconds before the command is killed (default 120)."
+                    "description": format!("Seconds before the command is killed (default {default_timeout_secs}).")
                 }
             },
             "required": ["command"],

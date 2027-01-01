@@ -119,8 +119,9 @@ verify_command = []
 # model = ""
 
 # Name of the environment variable holding the OpenRouter API key (default:
-# OPENROUTER_API_KEY). Required on startup when enabled in host mode; the key
-# stays in minion on the host and is never passed into the sandbox.
+# OPENROUTER_API_KEY). Required on startup when enabled in host mode (except
+# for --dry-run); the key stays in minion on the host and is never passed into
+# the container sandbox.
 # api_key_env = "OPENROUTER_API_KEY"
 
 # OpenRouter-compatible API base URL (default: https://openrouter.ai/api/v1).

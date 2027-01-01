@@ -10,7 +10,7 @@ Only one agent job runs at a time, so each repository has at most one pull reque
 - `[lints.rust] unsafe_code = "forbid"`.
 - Dependencies, and nothing else: `anyhow = "1"`, `openrouter-rs = "0.31"`, `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }`, `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }`, `toml = "1"`.
 - TLS: before any HTTP client is built, install the ring crypto provider once with `#[allow(deprecated)] rustls::crypto::ring::default_provider().install_default()`. `reqwest` needs a process-wide provider because of the `rustls-no-provider` feature. `openrouter-rs` enables reqwest's `rustls` feature (aws-lc-rs), so the build also compiles `aws-lc-sys` alongside `ring` (both use cc-rs by default; no cmake needed); both providers end up in the binary, and ring is the installed default.
-- `openrouter-rs 0.31.0` declares `rust-version = "1.93"`; the manifest keeps `rust-version = "1.85"`, which is not enforced against dependencies by Cargo, and the toolchain is stable (`rust-toolchain.toml`).
+- `openrouter-rs 0.31.0` declares `rust-version = "1.93"`. The manifest still says `rust-version = "1.85"`; Cargo only checks that `rust-version` against the active toolchain when resolving, and the pinned toolchain is stable (`rust-toolchain.toml`, currently 1.99), so builds work, but building on Rust 1.85–1.92 would fail in the dependency. Treat the effective MSRV as 1.93 unless the manifest is bumped.
 - Code style: plain functions and data, no traits unless a real cut point emerges, no `unsafe`. Formatting must pass `cargo fmt --all --check`, lints `cargo clippy --all-targets -- -D warnings`, tests `cargo test --all-targets`.
 
 ## CLI
@@ -57,7 +57,7 @@ enabled = false
 mode = "external"                 # external | host
 trigger = "ci_failed"             # ci_failed | all
 command = ["opencode", "run", "--auto", "{prompt}"] # external mode only
-env = ["ANTHROPIC_API_KEY"]       # host environment variables forwarded into the container (unused in host mode)
+env = ["ANTHROPIC_API_KEY"]       # host variables forwarded into the container sandbox (only affects the container backend)
 # instructions = "..."            # inline extra instructions for the agent
 # instructions_file = "agent.md"  # file with extra instructions; not together with instructions
 max_attempts = 2
@@ -258,7 +258,7 @@ pub struct RunSummary { pub repos: usize, pub prs: usize, pub merged: usize, pub
 
 ## Application shell (`main.rs`)
 
-Parse arguments, load config, read token from env, read the model API key from the variable named by `agent.api_key_env` when `agent.enabled && agent.mode == AgentMode::Host` (missing or blank is exit 2 naming the variable), create state store, build sandbox (env allowlist from `cfg.agent.env`, always excluding the GitHub token variable and, in host mode, the model API key variable), build `Github`, build `Engine`, then either run one pass (`--once`) or loop. On a pass error log to stderr and keep going. Ctrl-C ends the loop cleanly (exit 0).
+Parse arguments, load config, read token from env, read the model API key from the variable named by `agent.api_key_env` when `agent.enabled && agent.mode == AgentMode::Host` and not `--dry-run` (missing or blank is exit 2 naming the variable), create state store, build sandbox (env allowlist from `cfg.agent.env`, always excluding the GitHub token variable and, in host mode, the model API key variable), build `Github`, build `Engine`, then either run one pass (`--once`) or loop. On a pass error log to stderr and keep going. Ctrl-C ends the loop cleanly (exit 0).
 
 ## Non-goals
 

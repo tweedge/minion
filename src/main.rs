@@ -124,10 +124,11 @@ fn read_token(name: &str) -> anyhow::Result<String> {
     }
 }
 
-/// The model API key is only needed for the built-in host agent. It is read
-/// here and kept in memory; it is never added to the sandbox environment.
-fn read_model_api_key(cfg: &Config) -> anyhow::Result<Option<String>> {
-    if cfg.agent.enabled && cfg.agent.mode == AgentMode::Host {
+/// The model API key is only needed for the built-in host agent, and never in
+/// a dry run (which does not call the model). It is read here and kept in
+/// memory; it is never added to the sandbox environment.
+fn read_model_api_key(cfg: &Config, dry_run: bool) -> anyhow::Result<Option<String>> {
+    if !dry_run && cfg.agent.enabled && cfg.agent.mode == AgentMode::Host {
         Ok(Some(read_token(&cfg.agent.api_key_env)?))
     } else {
         Ok(None)
@@ -155,7 +156,7 @@ fn build_engine(config_path: Option<PathBuf>, dry_run: bool) -> anyhow::Result<(
     };
     let cfg = Config::load(&path)?;
     let token = read_token(&cfg.github.token_env)?;
-    let model_api_key = read_model_api_key(&cfg)?;
+    let model_api_key = read_model_api_key(&cfg, dry_run)?;
     let state = StateStore::open(&cfg.resolved_state_dir())?;
     let model_api_key_env = (cfg.agent.enabled && cfg.agent.mode == AgentMode::Host)
         .then_some(cfg.agent.api_key_env.as_str());

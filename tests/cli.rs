@@ -569,6 +569,24 @@ fn host_mode_with_model_api_key_reaches_repository_resolution() {
 }
 
 #[test]
+fn host_mode_dry_run_does_not_require_model_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), HOST_CONFIG);
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .arg("--dry-run")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap();
+    assert_repository_resolution_failed(&output);
+}
+
+#[test]
 fn host_mode_without_model_exits_two_naming_the_config_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(
