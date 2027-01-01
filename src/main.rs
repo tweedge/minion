@@ -88,6 +88,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // nosemgrep: rust.lang.security.args.args -- argv[0] is discarded by skip(1) and never trusted
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(Cli::Help) => {
