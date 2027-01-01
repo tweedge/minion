@@ -135,6 +135,21 @@ verify_command = []
 # pass timeout_s (default: 120).
 # bash_timeout_secs = 120
 
+# Optional cost cap in US dollars per attempt, based on the cost reported in
+# model responses (default: unset, unlimited). When accumulated reported cost
+# exceeds this after a response that asks for tool calls, the attempt stops
+# before running those tools or calling the model again. Must be a finite
+# number greater than 0 when set.
+# max_cost_usd = 5.0
+
+# In host mode the model's conversation is written after every turn to
+# `.git/minion/transcript.json` inside the workspace (relative to the
+# repository root, so the working tree stays clean). The model may edit that
+# file to remove, shorten or reorganize its own context; minion adopts the
+# edited version before the next model call and restores the previous
+# transcript with a note when an edit cannot be loaded or is rejected by the
+# API.
+
 [sandbox]
 # Where the agent and verification commands run (default: "host"):
 #   "host"      - directly on the host; only for trusted agents

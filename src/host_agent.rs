@@ -1,9 +1,13 @@
 //! Host-side agent loop: minion calls the model itself (OpenRouter) and runs
 //! each `bash` tool call in the configured sandbox. The model API key stays on
-//! the host and never enters the sandbox.
+//! the host and never enters the sandbox. The conversation (without the system
+//! message) is stored as an editable transcript at
+//! `<workdir>/.git/minion/transcript.json`; edits the model makes to that file
+//! are adopted before the next model call.
 
-use std::fmt::Write as _;
-use std::path::Path;
+use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,6 +17,7 @@ use openrouter_rs::error::{HttpRequestErrorKind, OpenRouterError};
 use openrouter_rs::types::{
     CompletionsResponse, FinishReason, ResponseUsage, Role, Tool, ToolCall,
 };
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, unlinkat};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -22,19 +27,33 @@ use crate::sandbox::{CommandOutput, Sandbox};
 /// is truncated in the middle so the start and the end both stay visible.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
 
+/// Model-editable transcript path, relative to the repository root (the
+/// sandbox working directory). It lives inside `.git` so it never shows up as
+/// a working-tree change, and the same relative path works in every sandbox
+/// backend (the container backend mounts the workspace at `/work`).
+pub const TRANSCRIPT_RELATIVE_PATH: &str = ".git/minion/transcript.json";
+
+const TRANSCRIPT_TMP_FILE: &str = "transcript.json.tmp";
+/// Largest transcript file loaded from disk; a larger edit is refused instead
+/// of being read into memory.
+const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BASH_TIMEOUT_SECS: i64 = 86_400;
 const MAX_API_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const COMMAND_PREVIEW_CHARS: usize = 80;
+const REJECTION_MESSAGE_CHARS: usize = 300;
 
 /// Runtime description sent as the system message, modelled on FreeHand's
-/// prompt: a minimal loop, one `bash` tool, a status line after every turn.
+/// prompt: a minimal loop, one `bash` tool, a model-editable transcript, and a
+/// status line after every turn.
 pub const SYSTEM_PROMPT: &str = "\
 You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you.\n\
 \n\
 Tool: bash. Every command runs as `bash -lc` in the repository root, which is the working directory. You can use it for reading, editing, building, testing, and git commands. A command that runs longer than its configured timeout (see the tool description, or pass timeout_s in the call) is killed. Each result shows the command, its combined stdout and stderr (truncated in the middle when very long), and its exit status.\n\
 \n\
-After each turn the framework appends one line with the turn number, token counts for that turn, and cost when known. Make the smallest change that fixes the problem. When done, commit your work on the current branch and leave the working tree clean. Do not push; the host pushes after you finish. Reply without calling a tool to end the attempt, and briefly say what you produced and where.";
+Your editable context is stored in .git/minion/transcript.json, relative to the repository root. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. It is a JSON array of chat messages (each with a \"role\" and \"content\"), the conversation without the system message. Keep tool calls paired with their tool results. If your edit cannot be loaded or is rejected by the API, the previous transcript is restored and you are told why.\n\
+\n\
+After each turn the framework appends one line with the turn number, the current context size, total token counts, cost when known, and elapsed time. Make the smallest change that fixes the problem. When done, commit your work on the current branch and leave the working tree clean. Do not push; the host pushes after you finish. Reply without calling a tool to end the attempt, and briefly say what you produced and where.";
 
 /// Runs the host agent loop for one attempt until the model replies without
 /// calling a tool. Returns the model's final reply text.
@@ -59,22 +78,42 @@ pub async fn run_attempt(
         .context("agent.model is not configured")?;
     let client = build_client(&cfg.agent.api_url, api_key)?;
     let tool = bash_tool(cfg.agent.bash_timeout_secs);
-    let deadline = Instant::now() + timeout;
-    let mut messages = vec![
-        Message::new(Role::System, SYSTEM_PROMPT),
-        Message::new(Role::User, task_prompt),
-    ];
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let system = Message::new(Role::System, SYSTEM_PROMPT);
+    let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, task_prompt)]);
+    transcript.initialize()?;
+    let mut totals = RunTotals::default();
 
     for turn in 1..=cfg.agent.max_turns {
-        let request = ChatCompletionRequest::builder()
-            .model(model)
-            .messages(messages.clone())
-            .tools(vec![tool.clone()])
-            .tool_choice_auto()
-            .parallel_tool_calls(false)
-            .build()
-            .context("failed to build model request")?;
-        let response = send_request(&client, &request, deadline, timeout).await?;
+        transcript.begin_turn()?;
+        let response = loop {
+            let request = ChatCompletionRequest::builder()
+                .model(model)
+                .messages(transcript.request_messages(&system))
+                .tools(vec![tool.clone()])
+                .tool_choice_auto()
+                .parallel_tool_calls(false)
+                .build()
+                .context("failed to build model request")?;
+            match send_request(&client, &request, deadline, timeout).await {
+                Ok(response) => break response,
+                Err(error) if transcript.edited_pending && is_transcript_rejection(&error) => {
+                    // The API rejected the transcript the model edited: restore
+                    // the last accepted one with a note and retry the call once
+                    // within this turn (restoring clears the pending flag, so a
+                    // second rejection propagates).
+                    let reason = transcript_rejection_reason(&error);
+                    eprintln!(
+                        "host-agent: turn {turn}: edited transcript rejected ({reason}); restoring the previous transcript"
+                    );
+                    transcript.restore_last_accepted(&reason)?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        transcript.mark_accepted();
+        totals.account(response.usage.as_ref());
 
         let Some(choice) = response.choices.first() else {
             bail!("model returned no choices");
@@ -101,20 +140,32 @@ pub async fn run_attempt(
         let assistant = Message::try_from(message).context("failed to read assistant message")?;
         let Some(tool_calls) = choice.tool_calls().filter(|calls| !calls.is_empty()) else {
             let reply = choice.content().unwrap_or_default().trim().to_string();
-            messages.push(assistant);
+            transcript.append_assistant(assistant)?;
             return Ok(reply);
         };
+        // Stop before running more tools once the attempt's reported cost is
+        // over budget. A final reply above ends the attempt before this check.
+        if let Some(limit) = cfg.agent.max_cost_usd
+            && totals.cost_usd > limit
+        {
+            bail!(
+                "cost limit exceeded (${:.4} > ${:.4})",
+                totals.cost_usd,
+                limit
+            );
+        }
 
-        messages.push(assistant);
+        transcript.append_assistant(assistant)?;
         for call in tool_calls {
             let remaining = remaining_time(deadline, timeout)?;
             let result = execute_tool_call(workdir, sandbox, cfg, call, remaining, turn).await;
-            messages.push(Message::tool_response_named(call.id(), call.name(), result));
+            transcript.append_tool_result(Message::tool_response_named(
+                call.id(),
+                call.name(),
+                result,
+            ))?;
         }
-        messages.push(Message::new(
-            Role::User,
-            status_line(turn, response.usage.as_ref()),
-        ));
+        transcript.append_status(status_line(turn, &totals, started.elapsed()))?;
     }
 
     bail!(
@@ -189,7 +240,9 @@ async fn send_request(
             Err(_) => bail!("{}", timeout_message(timeout)),
         };
         if attempt >= MAX_API_ATTEMPTS || !is_retryable(&error) {
-            return Err(anyhow!("model request failed: {error}"));
+            return Err(
+                anyhow::Error::new(RequestError { inner: error }).context("model request failed")
+            );
         }
         // A server-provided Retry-After wins, capped so a hostile header
         // cannot stall the attempt; otherwise 1s, then 2s.
@@ -401,25 +454,551 @@ fn truncate_middle(text: &str, max_chars: usize) -> String {
     format!("{head_text}\n…[{removed} chars truncated]…\n{tail_text}")
 }
 
-/// One-line status note appended after every tool turn, so the model sees a
-/// minimal meter of tokens and cost.
-fn status_line(turn: u32, usage: Option<&ResponseUsage>) -> String {
-    let Some(usage) = usage else {
-        return format!("[harness] turn {turn} | usage unavailable");
-    };
-    let cached = usage
-        .prompt_tokens_details
-        .as_ref()
-        .and_then(|details| details.cached_tokens)
-        .unwrap_or(0);
-    let mut line = format!(
-        "[harness] turn {turn} | input {} (cached {cached}) output {} tokens",
-        usage.prompt_tokens, usage.completion_tokens
-    );
-    if let Some(cost) = usage.cost {
-        let _ = write!(line, " | ${cost:.2}");
+/// Token and cost totals accumulated across the turns of one attempt, and the
+/// context size reported by the last model response.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RunTotals {
+    context_tokens: u32,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    cost_usd: f64,
+    cost_known: bool,
+}
+
+impl RunTotals {
+    /// Accounts one response's usage. Totals with no cost-bearing response so
+    /// far report `cost unknown`; a partial total (some responses reported a
+    /// cost, others did not) reports the sum of the known costs.
+    fn account(&mut self, usage: Option<&ResponseUsage>) {
+        let Some(usage) = usage else {
+            return;
+        };
+        self.context_tokens = usage.prompt_tokens;
+        self.input_tokens += u64::from(usage.prompt_tokens);
+        self.cached_tokens += u64::from(
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens)
+                .unwrap_or(0),
+        );
+        self.output_tokens += u64::from(usage.completion_tokens);
+        if let Some(cost) = usage.cost {
+            self.cost_usd += cost;
+            self.cost_known = true;
+        }
     }
-    line
+}
+
+/// One-line status note appended after every tool turn, so the model sees a
+/// meter of the context size, totals, cost and elapsed time (like FreeHand's
+/// status line).
+fn status_line(turn: u32, totals: &RunTotals, elapsed: Duration) -> String {
+    let cost = if totals.cost_known {
+        format!("${:.2}", totals.cost_usd)
+    } else {
+        "cost unknown".to_string()
+    };
+    format!(
+        "[harness] turn {turn} | context {} tokens | total in {} (cached {}) out {} tokens | {cost} | {:.1} min elapsed",
+        totals.context_tokens,
+        totals.input_tokens,
+        totals.cached_tokens,
+        totals.output_tokens,
+        elapsed.as_secs_f64() / 60.0
+    )
+}
+
+/// The model-editable transcript: the conversation without the system
+/// message, persisted as a JSON array at `<workdir>/.git/minion/transcript.json`
+/// after every change. Before each model call the file is re-read; if the
+/// model edited it (for example through `bash`), the parsed transcript
+/// replaces the in-memory items, and if the API then rejects the edited
+/// transcript, the last accepted snapshot is restored.
+///
+/// The sandboxed model controls `.git/minion`, so every read and write
+/// refuses symlinks and other non-regular files: the transcript must never
+/// become a way to read or overwrite host files outside the workspace.
+struct Transcript {
+    workdir: PathBuf,
+    items: Vec<Message>,
+    /// Bytes of the file as last written or loaded, to detect external edits.
+    last_written: Vec<u8>,
+    /// Item count matching the file on disk, for reporting edit sizes.
+    saved_len: usize,
+    /// The last transcript the API accepted: the items of the last successful
+    /// model request, refreshed at the end of each clean turn (and at
+    /// initialization).
+    last_accepted: Vec<Message>,
+    /// Whether an adopted edit has not yet been accepted or rejected by the API.
+    edited_pending: bool,
+    /// Messages appended since the last accepted snapshot: the current turn's
+    /// assistant messages and tool results (not harness notes). They follow an
+    /// adopted edit and are re-appended after the restored snapshot when the
+    /// API rejects an edited transcript.
+    turn_items: Vec<Message>,
+}
+
+impl Transcript {
+    fn new(workdir: &Path, items: Vec<Message>) -> Self {
+        Self {
+            workdir: workdir.to_path_buf(),
+            saved_len: items.len(),
+            items,
+            last_written: Vec::new(),
+            last_accepted: Vec::new(),
+            edited_pending: false,
+            turn_items: Vec::new(),
+        }
+    }
+
+    /// Writes the initial transcript and records it as the last accepted
+    /// snapshot. The directory is created before the first model call so the
+    /// file is already there when the model looks for it.
+    fn initialize(&mut self) -> Result<()> {
+        self.last_accepted = self.items.clone();
+        self.save()
+    }
+
+    /// Builds the request's message list: the system message followed by the
+    /// transcript items.
+    fn request_messages(&self, system: &Message) -> Vec<Message> {
+        let mut messages = Vec::with_capacity(self.items.len() + 1);
+        messages.push(system.clone());
+        messages.extend(self.items.iter().cloned());
+        messages
+    }
+
+    /// Starts a model turn: adopts an edit made since the last write (between
+    /// turns) and writes the transcript the model call will send.
+    fn begin_turn(&mut self) -> Result<()> {
+        self.reload_if_edited()?;
+        self.save()
+    }
+
+    /// Marks the transcript as accepted by the API: the request just succeeded
+    /// with the current items, so they become the snapshot a rejected edit
+    /// reverts to, and the current turn's items start empty.
+    fn mark_accepted(&mut self) {
+        self.last_accepted = self.items.clone();
+        self.turn_items.clear();
+        self.edited_pending = false;
+    }
+
+    /// Appends the assistant message of the current response and persists it.
+    fn append_assistant(&mut self, message: Message) -> Result<()> {
+        self.items.push(message.clone());
+        self.turn_items.push(message);
+        self.save()
+    }
+
+    /// Appends a tool result, adopts any transcript edit the tool made, and
+    /// persists the result.
+    fn append_tool_result(&mut self, message: Message) -> Result<()> {
+        self.items.push(message.clone());
+        self.turn_items.push(message);
+        self.reload_if_edited()?;
+        self.save()
+    }
+
+    /// Appends the end-of-turn status note and persists it. With no edit
+    /// pending, this state becomes the last accepted snapshot.
+    fn append_status(&mut self, text: String) -> Result<()> {
+        self.items.push(Message::new(Role::User, text));
+        self.save()?;
+        if !self.edited_pending {
+            self.last_accepted = self.items.clone();
+            self.turn_items.clear();
+        }
+        Ok(())
+    }
+
+    /// Restores the last accepted transcript (plus the current turn's items),
+    /// appends a note explaining the rejection, and persists it.
+    fn restore_last_accepted(&mut self, reason: &str) -> Result<()> {
+        let mut items = self.last_accepted.clone();
+        items.extend(self.turn_items.iter().cloned());
+        items.push(Message::new(
+            Role::User,
+            format!(
+                "[harness] your edited transcript was rejected by the API ({reason}); the previous transcript was restored."
+            ),
+        ));
+        self.items = items;
+        self.edited_pending = false;
+        self.turn_items.clear();
+        self.save()
+    }
+
+    /// Re-reads the transcript file and adopts it when its bytes differ from
+    /// what this process last wrote. An edit that cannot be read or parsed
+    /// keeps the previous transcript and appends a note explaining why.
+    fn reload_if_edited(&mut self) -> Result<()> {
+        let raw = match read_transcript(&self.workdir) {
+            TranscriptFile::Raw(raw) => raw,
+            TranscriptFile::Missing => return Ok(()),
+            TranscriptFile::Unreadable(reason) => {
+                self.note_unreadable_edit(&reason);
+                return Ok(());
+            }
+        };
+        if raw == self.last_written {
+            return Ok(());
+        }
+        match parse_transcript(&raw) {
+            Ok(items) => {
+                let before = self.saved_len;
+                let count = items.len();
+                // Keep the current turn's items after the edited ones unless the
+                // edit already contains them, so the model's own turn is not lost.
+                let mut kept = items.clone();
+                kept.extend(
+                    self.turn_items
+                        .iter()
+                        .filter(|item| !items.iter().any(|existing| messages_equal(existing, item)))
+                        .cloned(),
+                );
+                kept.push(Message::new(
+                    Role::User,
+                    format!(
+                        "[harness] loaded your edited transcript.json ({before} -> {count} items)."
+                    ),
+                ));
+                self.items = kept;
+                self.last_written = raw;
+                self.saved_len = count;
+                self.edited_pending = true;
+                eprintln!("host-agent: loaded edited transcript.json ({before} -> {count} items)");
+                Ok(())
+            }
+            Err(error) => {
+                self.note_unreadable_edit(&error);
+                Ok(())
+            }
+        }
+    }
+
+    /// Appends the "could not be loaded" note while keeping the previous
+    /// transcript. The next `save` restores a regular transcript file.
+    fn note_unreadable_edit(&mut self, reason: &str) {
+        self.items.push(Message::new(
+            Role::User,
+            format!(
+                "[harness] transcript.json was edited but could not be loaded ({reason}); the previous transcript is used."
+            ),
+        ));
+        eprintln!("host-agent: transcript.json edit could not be loaded: {reason}");
+    }
+
+    /// Serializes the items as a pretty-printed JSON array and writes it
+    /// atomically (temp file then rename) relative to opened directory
+    /// descriptors, so a concurrent reader never sees a partial file and a
+    /// symlink swapped into any path component is never followed.
+    fn save(&mut self) -> Result<()> {
+        let git = open_or_create_git_dir(&self.workdir)?;
+        let dir = open_or_create_minion_dir(&git)?;
+        let raw =
+            serde_json::to_vec_pretty(&self.items).context("failed to serialize the transcript")?;
+        // Remove any leftover temp entry (a symlink planted by the model is
+        // unlinked itself, never its target; an empty directory planted there
+        // is removed with REMOVEDIR).
+        match unlinkat(&dir, TRANSCRIPT_TMP_FILE, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(error) if is_missing(&error) => {}
+            Err(error) if error == rustix::io::Errno::ISDIR => {
+                match unlinkat(&dir, TRANSCRIPT_TMP_FILE, AtFlags::REMOVEDIR) {
+                    Ok(()) => {}
+                    Err(error) if is_missing(&error) => {}
+                    Err(error) => {
+                        return Err(error).context("failed to clear transcript temp directory");
+                    }
+                }
+            }
+            Err(error) => return Err(error).context("failed to clear transcript temp file"),
+        }
+        let tmp = openat(
+            &dir,
+            TRANSCRIPT_TMP_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .context("failed to create transcript temp file")?;
+        let mut tmp = std::fs::File::from(tmp);
+        tmp.write_all(&raw)
+            .context("failed to write transcript temp file")?;
+        drop(tmp);
+        // `renameat` replaces the destination entry (even a symlink) without
+        // following it, inside the opened directory.
+        if let Err(error) = renameat(&dir, TRANSCRIPT_TMP_FILE, &dir, TRANSCRIPT_FILE_NAME) {
+            // A directory at the transcript path cannot be replaced by rename;
+            // remove it when it is an empty directory the model created and
+            // retry once. A non-empty directory still fails the save.
+            let removed = unlinkat(&dir, TRANSCRIPT_FILE_NAME, AtFlags::REMOVEDIR).is_ok();
+            if !removed {
+                return Err(error).context("failed to replace transcript");
+            }
+            renameat(&dir, TRANSCRIPT_TMP_FILE, &dir, TRANSCRIPT_FILE_NAME)
+                .context("failed to replace transcript")?;
+        }
+        self.last_written = raw;
+        self.saved_len = self.items.len();
+        Ok(())
+    }
+}
+
+const DIRECTORY_NAME: &str = "minion";
+const TRANSCRIPT_FILE_NAME: &str = "transcript.json";
+
+enum TranscriptFile {
+    Missing,
+    /// The path exists but cannot be used as a transcript file (symlink, FIFO,
+    /// directory, device, unreadable, or oversized file).
+    Unreadable(String),
+    Raw(Vec<u8>),
+}
+
+/// Flags for opening a directory descriptor without following symlinks.
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Flags for reading the transcript: never follow a symlink and never block
+/// opening a FIFO (the descriptor is checked with `fstat` before reading).
+fn read_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+fn is_missing(error: &rustix::io::Errno) -> bool {
+    *error == rustix::io::Errno::NOENT
+}
+
+/// Errors meaning the path cannot be used as a transcript (symlink, non-file,
+/// permission denied, not a directory): reported to the model instead of
+/// failing the attempt.
+fn is_refused(error: &rustix::io::Errno) -> bool {
+    matches!(
+        *error,
+        rustix::io::Errno::LOOP
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::ISDIR
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM
+    )
+}
+
+/// Opens an existing directory without following a symlink at `path`.
+fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
+    openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Opens or creates a directory below an opened parent descriptor, one
+/// component at a time (`mkdirat` + `openat` with `O_NOFOLLOW`), refusing a
+/// symlink or other non-directory at that component.
+fn open_or_create_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Ok(dir) => return Ok(dir),
+        Err(error) if is_missing(&error) => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("directory {name} is not a real directory; refusing to follow symlinks")
+            });
+        }
+    }
+    match mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+        Ok(()) => {}
+        Err(error) if error == rustix::io::Errno::EXIST => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to create directory {name}"));
+        }
+    }
+    openat(parent, name, dir_flags(), Mode::empty()).with_context(|| {
+        format!("directory {name} is not a real directory; refusing to follow symlinks")
+    })
+}
+
+/// Opens `.git` relative to the workspace directory, creating it when missing.
+fn open_or_create_git_dir(workdir: &Path) -> Result<OwnedFd> {
+    let base = open_dir(workdir).with_context(|| {
+        format!(
+            "transcript directory {} is not a real directory; refusing to follow symlinks",
+            workdir.display()
+        )
+    })?;
+    open_or_create_dir(&base, ".git")
+}
+
+/// Opens `.git/minion` relative to the opened `.git` descriptor, creating it
+/// (one component, relative to the descriptor) when missing, without following
+/// symlinks in either step.
+fn open_or_create_minion_dir(git: &OwnedFd) -> Result<OwnedFd> {
+    open_or_create_dir(git, DIRECTORY_NAME)
+}
+
+/// Reads the transcript relative to the workspace directory, creating nothing.
+/// Directories are opened with `O_NOFOLLOW | O_DIRECTORY` and the transcript
+/// with `O_NOFOLLOW | O_NONBLOCK`, then checked with `fstat` on the opened
+/// descriptor: only a regular file within the size cap is read.
+fn read_transcript(workdir: &Path) -> TranscriptFile {
+    let base = match open_dir(workdir) {
+        Ok(base) => base,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open workspace ({error})"));
+        }
+    };
+    let git = match openat(&base, ".git", dir_flags(), Mode::empty()) {
+        Ok(git) => git,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open .git ({error})"));
+        }
+    };
+    let dir = match openat(&git, DIRECTORY_NAME, dir_flags(), Mode::empty()) {
+        Ok(dir) => dir,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => {
+            return TranscriptFile::Unreadable(format!("failed to open .git/minion ({error})"));
+        }
+    };
+    let file = match openat(&dir, TRANSCRIPT_FILE_NAME, read_flags(), Mode::empty()) {
+        Ok(file) => file,
+        Err(error) if is_missing(&error) => return TranscriptFile::Missing,
+        Err(error) if is_refused(&error) => {
+            return TranscriptFile::Unreadable("not a regular file".to_string());
+        }
+        Err(error) => return TranscriptFile::Unreadable(format!("failed to open file ({error})")),
+    };
+    // The descriptor was opened with O_NONBLOCK, so openat cannot have hung on
+    // a FIFO; fstat on the same descriptor decides whether it is a regular file.
+    let stat = match fstat(&file) {
+        Ok(stat) => stat,
+        Err(error) => return TranscriptFile::Unreadable(format!("failed to inspect ({error})")),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return TranscriptFile::Unreadable("not a regular file".to_string());
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > MAX_TRANSCRIPT_BYTES as u64 {
+        return TranscriptFile::Unreadable(format!("file is too large ({} bytes)", stat.st_size));
+    }
+    let mut file = std::fs::File::from(file);
+    let mut raw = Vec::new();
+    {
+        let mut limited = std::io::Read::take(&mut file, (MAX_TRANSCRIPT_BYTES as u64) + 1);
+        if let Err(error) = limited.read_to_end(&mut raw) {
+            return TranscriptFile::Unreadable(format!("failed to read ({error})"));
+        }
+    }
+    if raw.len() > MAX_TRANSCRIPT_BYTES {
+        return TranscriptFile::Unreadable(format!(
+            "file is too large (over {MAX_TRANSCRIPT_BYTES} bytes)"
+        ));
+    }
+    TranscriptFile::Raw(raw)
+}
+
+/// Parses an edited transcript file: a JSON array of chat messages with no
+/// system message (the system prompt stays harness-controlled). Errors are
+/// reported as text for the "could not be loaded" note.
+fn parse_transcript(raw: &[u8]) -> Result<Vec<Message>, String> {
+    let items: Vec<Message> = serde_json::from_slice(raw)
+        .map_err(|error| format!("expected a JSON array of chat messages ({error})"))?;
+    if let Some(index) = items
+        .iter()
+        .position(|item| matches!(item.role, Role::System))
+    {
+        return Err(format!(
+            "message {index} has role system; the system message is fixed"
+        ));
+    }
+    Ok(items)
+}
+
+/// Whether a failed model request is an API rejection of the edited transcript:
+/// a 4xx client error other than timeout/rate limiting (HTTP 408/429). Other
+/// failures (transport errors, 5xx, timeouts) propagate unchanged.
+fn is_transcript_rejection(error: &anyhow::Error) -> bool {
+    let Some(context) = error.downcast_ref::<RequestError>() else {
+        return false;
+    };
+    match &context.inner {
+        OpenRouterError::Api(api) => api.is_client_error() && !api.is_retryable(),
+        _ => false,
+    }
+}
+
+/// Short description of why the API rejected the request, for the restore note.
+fn transcript_rejection_reason(error: &anyhow::Error) -> String {
+    let Some(context) = error.downcast_ref::<RequestError>() else {
+        return "unknown error".to_string();
+    };
+    match &context.inner {
+        OpenRouterError::Api(api) => {
+            let message: String = api
+                .message
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let message = message.trim();
+            if message.is_empty() {
+                format!("HTTP {}", api.status.as_u16())
+            } else {
+                format!(
+                    "HTTP {}: {}",
+                    api.status.as_u16(),
+                    truncate_end(message, REJECTION_MESSAGE_CHARS)
+                )
+            }
+        }
+        _ => "unknown error".to_string(),
+    }
+}
+
+/// Compares two messages by their JSON form, since `Message` does not
+/// implement `PartialEq`.
+fn messages_equal(left: &Message, right: &Message) -> bool {
+    match (serde_json::to_value(left), serde_json::to_value(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The model API error carried by `send_request` errors as their cause, so
+/// callers can tell a transcript-rejecting 4xx from a transport failure.
+#[derive(Debug)]
+struct RequestError {
+    inner: OpenRouterError,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(formatter)
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+fn truncate_end(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max_chars).collect();
+    shortened.push_str("...");
+    shortened
 }
 
 #[cfg(test)]
@@ -807,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn status_line_formats_usage_and_cost() {
+    fn status_line_formats_context_totals_cost_and_elapsed() {
         let usage: ResponseUsage = serde_json::from_value(json!({
             "prompt_tokens": 1200,
             "completion_tokens": 34,
@@ -815,10 +1394,14 @@ mod tests {
             "prompt_tokens_details": {"cached_tokens": 900}
         }))
         .unwrap();
+        let mut totals = RunTotals::default();
+        totals.account(Some(&usage));
         assert_eq!(
-            status_line(1, Some(&usage)),
-            "[harness] turn 1 | input 1200 (cached 900) output 34 tokens"
+            status_line(1, &totals, Duration::from_secs(30)),
+            "[harness] turn 1 | context 1200 tokens | total in 1200 (cached 900) out 34 tokens | cost unknown | 0.5 min elapsed"
         );
+        assert_eq!(totals.cost_usd, 0.0);
+        assert!(!totals.cost_known);
 
         let with_cost: ResponseUsage = serde_json::from_value(json!({
             "prompt_tokens": 10,
@@ -827,12 +1410,49 @@ mod tests {
             "cost": 0.0125
         }))
         .unwrap();
+        totals.account(Some(&with_cost));
         assert_eq!(
-            status_line(3, Some(&with_cost)),
-            "[harness] turn 3 | input 10 (cached 0) output 2 tokens | $0.01"
+            status_line(2, &totals, Duration::from_secs(90)),
+            "[harness] turn 2 | context 10 tokens | total in 1210 (cached 900) out 36 tokens | $0.01 | 1.5 min elapsed"
         );
+        assert_eq!(totals.cost_usd, 0.0125);
+        assert!(totals.cost_known);
+    }
 
-        assert_eq!(status_line(2, None), "[harness] turn 2 | usage unavailable");
+    #[test]
+    fn account_accumulates_usage_and_ignores_missing_usage() {
+        let mut totals = RunTotals::default();
+        totals.account(None);
+        assert_eq!(totals, RunTotals::default());
+
+        let first: ResponseUsage = serde_json::from_value(json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "cost": 0.004
+        }))
+        .unwrap();
+        let second: ResponseUsage = serde_json::from_value(json!({
+            "prompt_tokens": 250,
+            "completion_tokens": 20,
+            "total_tokens": 270,
+            "cost": 0.006
+        }))
+        .unwrap();
+        totals.account(Some(&first));
+        totals.account(Some(&second));
+        assert_eq!(
+            totals,
+            RunTotals {
+                context_tokens: 250,
+                input_tokens: 350,
+                cached_tokens: 40,
+                output_tokens: 30,
+                cost_usd: 0.01,
+                cost_known: true,
+            }
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -886,12 +1506,11 @@ mod tests {
         assert_eq!(first["tools"][0]["function"]["name"], "bash");
         let messages = first["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
+        let system_text = messages[0]["content"].as_str().unwrap();
+        assert!(system_text.contains("minimal framework"), "{messages:?}");
         assert!(
-            messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("minimal framework"),
-            "{messages:?}"
+            system_text.contains("Your editable context is stored in .git/minion/transcript.json"),
+            "{system_text}"
         );
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "fix the thing");
@@ -912,9 +1531,59 @@ mod tests {
         assert!(tool_content.contains("[exit 0,"), "{tool_content}");
         let status = &second_messages[4];
         assert_eq!(status["role"], "user");
-        assert_eq!(
-            status["content"],
-            "[harness] turn 1 | input 10 (cached 0) output 5 tokens"
+        let status_content = status["content"].as_str().unwrap();
+        assert!(
+            status_content.starts_with(
+                "[harness] turn 1 | context 10 tokens | total in 10 (cached 0) out 5 tokens | cost unknown | "
+            ),
+            "{status_content}"
+        );
+        assert!(status_content.ends_with(" min elapsed"), "{status_content}");
+
+        // The transcript file lives inside .git so the working tree stays clean
+        // and the model can see it at the path named in the system prompt.
+        let transcript_path = tmp.path().join(TRANSCRIPT_RELATIVE_PATH);
+        let transcript: Value =
+            serde_json::from_str(&std::fs::read_to_string(&transcript_path).unwrap()).unwrap();
+        let items = transcript.as_array().unwrap();
+        assert_eq!(items.len(), 5, "{transcript}");
+        assert_eq!(items[0]["role"], "user");
+        assert_eq!(items[0]["content"], "fix the thing");
+        assert_eq!(items[1]["role"], "assistant");
+        assert_eq!(items[1]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(items[2]["role"], "tool");
+        assert_eq!(items[2]["tool_call_id"], "call-1");
+        assert_eq!(items[3]["role"], "user");
+        assert!(
+            items[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[harness] turn 1")
+        );
+        assert_eq!(items[4]["role"], "assistant");
+        assert_eq!(items[4]["content"], "done");
+        assert!(
+            !transcript_path
+                .with_file_name("transcript.json.tmp")
+                .exists()
+        );
+
+        // A fresh repository sees the transcript only inside .git.
+        let git = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let status = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        let status_text = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            !status_text.contains("transcript.json"),
+            "transcript must not appear in git status: {status_text}"
         );
     }
 
@@ -1314,6 +1983,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_transcript_retry_does_not_consume_a_turn() {
+        let command = r#"printf '%s' '[{"role":"user","content":"short context"}]' > .git/minion/transcript.json"#;
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::error(
+                400,
+                "Bad Request",
+                json!({"error": {"code": 400, "message": "tool call id call-1 has no tool response"}}),
+            ),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let mut cfg = host_config(&mock.url);
+        cfg.agent.max_turns = 2;
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        assert_eq!(mock.requests().len(), 3);
+    }
+
+    #[tokio::test]
     async fn truncated_response_fails_the_attempt() {
         let mock = MockModel::start(vec![MockReply::ok(json!({
             "id": "mock",
@@ -1366,5 +2068,969 @@ mod tests {
 
         let text = error_text(err);
         assert!(text.contains("agent.model"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Model-editable transcript.
+    // -----------------------------------------------------------------------
+
+    fn message_texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| match &message.content {
+                openrouter_rs::api::chat::Content::Text(text) => text.clone(),
+                _ => "<non-text>".to_string(),
+            })
+            .collect()
+    }
+
+    fn read_transcript(workdir: &Path) -> Vec<Message> {
+        let raw = std::fs::read(workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    }
+
+    fn write_transcript(workdir: &Path, items: &[Message]) {
+        let raw = serde_json::to_string_pretty(items).unwrap();
+        std::fs::write(workdir.join(TRANSCRIPT_RELATIVE_PATH), raw).unwrap();
+    }
+
+    #[test]
+    fn transcript_round_trip_keeps_message_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assistant_with_reasoning: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}
+            }],
+            "reasoning_details": [{
+                "type": "reasoning.encrypted",
+                "data": "opaque",
+                "signature": "sig-1"
+            }]
+        }))
+        .unwrap();
+        let items = vec![
+            Message::new(Role::User, "do the thing"),
+            assistant_with_reasoning,
+            Message::tool_response_named("call-1", "bash", "$ true\n[exit 0, 0.0s]"),
+        ];
+        let mut transcript = Transcript::new(tmp.path(), items.clone());
+        transcript.initialize().unwrap();
+
+        let path = tmp.path().join(TRANSCRIPT_RELATIVE_PATH);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("[\n"), "pretty JSON array: {raw}");
+        let loaded: Vec<Message> = serde_json::from_str(&raw).unwrap();
+        let original = serde_json::to_value(&items).unwrap();
+        let round_tripped = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(round_tripped, original);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].role, Role::User);
+        assert!(matches!(
+            &loaded[0].content,
+            openrouter_rs::api::chat::Content::Text(text) if text == "do the thing"
+        ));
+        let tool_calls = loaded[1].tool_calls.as_ref().unwrap();
+        assert_eq!(tool_calls[0].id, "call-1");
+        assert_eq!(tool_calls[0].function.name, "bash");
+        assert_eq!(tool_calls[0].function.arguments, r#"{"command":"true"}"#);
+        assert_eq!(
+            loaded[1].reasoning_details.as_ref().unwrap()[0]
+                .signature
+                .as_deref(),
+            Some("sig-1")
+        );
+        assert_eq!(loaded[2].role, Role::Tool);
+        assert_eq!(loaded[2].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(loaded[2].name.as_deref(), Some("bash"));
+        assert!(!path.with_file_name("transcript.json.tmp").exists());
+    }
+
+    #[test]
+    fn transcript_adopts_external_edit_and_notes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(
+            tmp.path(),
+            vec![
+                Message::new(Role::User, "first"),
+                Message::new(Role::Assistant, "second"),
+                Message::new(Role::User, "third"),
+            ],
+        );
+        transcript.initialize().unwrap();
+
+        write_transcript(
+            tmp.path(),
+            &[
+                Message::new(Role::User, "first"),
+                Message::new(Role::User, "short"),
+            ],
+        );
+        transcript.begin_turn().unwrap();
+
+        assert!(transcript.edited_pending);
+        assert_eq!(
+            message_texts(&transcript.items),
+            vec![
+                "first",
+                "short",
+                "[harness] loaded your edited transcript.json (3 -> 2 items).",
+            ]
+        );
+        // The file was rewritten with the adopted items and the note.
+        assert_eq!(read_transcript(tmp.path()).len(), 3);
+        let system = Message::new(Role::System, SYSTEM_PROMPT);
+        let request = transcript.request_messages(&system);
+        assert_eq!(request.len(), 4);
+        assert_eq!(request[0].role, Role::System);
+        assert_eq!(request[2].role, Role::User);
+
+        // Nothing changed on disk: begin_turn is a no-op.
+        transcript.begin_turn().unwrap();
+        assert_eq!(transcript.items.len(), 3);
+    }
+
+    #[test]
+    fn transcript_invalid_edit_keeps_previous_and_notes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(
+            tmp.path(),
+            vec![
+                Message::new(Role::User, "first"),
+                Message::new(Role::Assistant, "second"),
+            ],
+        );
+        transcript.initialize().unwrap();
+
+        std::fs::write(tmp.path().join(TRANSCRIPT_RELATIVE_PATH), "{not json").unwrap();
+        transcript.begin_turn().unwrap();
+
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts.len(), 3);
+        assert_eq!(texts[0], "first");
+        assert_eq!(texts[1], "second");
+        assert!(
+            texts[2].starts_with("[harness] transcript.json was edited but could not be loaded"),
+            "{texts:?}"
+        );
+        assert!(
+            texts[2].ends_with("; the previous transcript is used."),
+            "{texts:?}"
+        );
+        // The file on disk was restored to valid JSON holding the previous items.
+        let disk = read_transcript(tmp.path());
+        assert_eq!(message_texts(&disk), texts);
+
+        // A second begin_turn does not repeat the note.
+        transcript.begin_turn().unwrap();
+        assert_eq!(transcript.items.len(), 3);
+    }
+
+    #[test]
+    fn transcript_rejects_non_array_and_system_message_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(tmp.path(), vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+
+        // A wrapped object (like FreeHand's {"items": [...]}) is not adopted.
+        std::fs::write(
+            tmp.path().join(TRANSCRIPT_RELATIVE_PATH),
+            r#"{"items":[{"role":"user","content":"x"}]}"#,
+        )
+        .unwrap();
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts[1].starts_with("[harness] transcript.json was edited but could not be loaded"),
+            "{texts:?}"
+        );
+
+        // An edit that adds a system message is rejected: the system prompt is
+        // fixed and cannot be replaced or reordered through the transcript.
+        write_transcript(
+            tmp.path(),
+            &[
+                Message::new(Role::System, "override"),
+                Message::new(Role::User, "task"),
+            ],
+        );
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        let note = texts.last().unwrap();
+        assert!(
+            note.contains("message 0 has role system; the system message is fixed"),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("; the previous transcript is used."),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn transcript_adopts_mid_turn_edit_and_keeps_the_current_turn_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(tmp.path(), vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        transcript.begin_turn().unwrap();
+
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "running bash"))
+            .unwrap();
+        // The tool rewrites the transcript to a single short message.
+        write_transcript(tmp.path(), &[Message::new(Role::User, "short")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-1", "bash", "output"))
+            .unwrap();
+
+        assert!(transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts.len(), 4);
+        assert_eq!(texts[0], "short");
+        assert_eq!(texts[1], "running bash");
+        assert_eq!(texts[2], "output");
+        assert!(
+            texts[3].starts_with("[harness] loaded your edited transcript.json (2 -> 1 items)."),
+            "{texts:?}"
+        );
+        // The restored snapshot on rejection is the initial task plus this
+        // turn's assistant and tool items, not the edited items.
+        assert_eq!(transcript.last_accepted.len(), 1);
+        assert_eq!(transcript.turn_items.len(), 2);
+    }
+
+    #[test]
+    fn second_mid_turn_edit_keeps_current_turn_items_and_clears_after_accept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(tmp.path(), vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        transcript.begin_turn().unwrap();
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "first call"))
+            .unwrap();
+        // First edit shrinks the transcript to one item.
+        write_transcript(tmp.path(), &[Message::new(Role::User, "edit one")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-1", "bash", "out one"))
+            .unwrap();
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "second call"))
+            .unwrap();
+        // Second edit in the same turn: the turn's items from both calls must
+        // still follow the edited items.
+        write_transcript(tmp.path(), &[Message::new(Role::User, "edit two")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-2", "bash", "out two"))
+            .unwrap();
+
+        let texts = message_texts(&transcript.items);
+        assert_eq!(
+            texts,
+            vec![
+                "edit two",
+                "first call",
+                "out one",
+                "second call",
+                "out two",
+                "[harness] loaded your edited transcript.json (5 -> 1 items).",
+            ]
+        );
+        assert_eq!(transcript.turn_items.len(), 4);
+
+        // Once the API accepts the edited transcript, those items become the
+        // snapshot: a later rejected edit restores them, not the original task.
+        transcript.mark_accepted();
+        assert!(!transcript.edited_pending);
+        assert!(transcript.turn_items.is_empty());
+        assert_eq!(message_texts(&transcript.last_accepted), texts);
+    }
+
+    #[test]
+    fn restore_last_accepted_appends_the_note_and_clears_the_pending_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(tmp.path(), vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        transcript.begin_turn().unwrap();
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "calling bash"))
+            .unwrap();
+        write_transcript(tmp.path(), &[Message::new(Role::User, "bad edit")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-1", "bash", "output"))
+            .unwrap();
+
+        transcript
+            .restore_last_accepted("HTTP 400: no tool response")
+            .unwrap();
+
+        assert!(!transcript.edited_pending);
+        assert!(transcript.turn_items.is_empty());
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts.len(), 4);
+        assert_eq!(texts[0], "task");
+        assert_eq!(texts[1], "calling bash");
+        assert_eq!(texts[2], "output");
+        assert_eq!(
+            texts[3],
+            "[harness] your edited transcript was rejected by the API (HTTP 400: no tool response); the previous transcript was restored."
+        );
+        assert_eq!(message_texts(&read_transcript(tmp.path())), texts);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_are_refused_instead_of_followed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let outside = workdir.join("outside.json");
+        std::fs::write(&outside, "host file that must not change").unwrap();
+
+        // A symlinked transcript is not read: the previous transcript is kept.
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        std::fs::remove_file(workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        symlink(&outside, workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts[1].contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // Saving replaces the symlink with a regular file and never touches the
+        // symlink's target.
+        let metadata = std::fs::symlink_metadata(workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "host file that must not change"
+        );
+
+        // A symlinked temp file is not written through either.
+        symlink(&outside, workdir.join(".git/minion/transcript.json.tmp")).unwrap();
+        transcript.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "host file that must not change"
+        );
+        assert!(
+            !std::fs::symlink_metadata(workdir.join(".git/minion/transcript.json.tmp")).is_ok(),
+            "the temp file was renamed over the transcript"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_oversized_and_unreadable_transcript_are_reported_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        let path = workdir.join(TRANSCRIPT_RELATIVE_PATH);
+
+        // A FIFO must not hang the host: O_NONBLOCK opens it and fstat rejects it.
+        std::fs::remove_file(&path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo should create the FIFO");
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts
+                .last()
+                .unwrap()
+                .contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // The save replaced the FIFO with a regular transcript file.
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+
+        // An oversized transcript is refused without being read into memory.
+        std::fs::write(
+            &path,
+            vec![b' '; crate::host_agent::MAX_TRANSCRIPT_BYTES + 1],
+        )
+        .unwrap();
+        transcript.begin_turn().unwrap();
+        let note = message_texts(&transcript.items).pop().unwrap();
+        assert!(
+            note.contains("could not be loaded (file is too large"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn planted_directory_at_transcript_path_is_replaced_on_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        let path = workdir.join(TRANSCRIPT_RELATIVE_PATH);
+
+        // The model replaces the transcript file with a directory.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts
+                .last()
+                .unwrap()
+                .contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // The save removed the empty directory and wrote a regular file.
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(matches!(
+            super::read_transcript(workdir),
+            TranscriptFile::Raw(_)
+        ));
+
+        // A directory planted at the temp file path is cleared too.
+        std::fs::create_dir(workdir.join(".git/minion/transcript.json.tmp")).unwrap();
+        transcript.save().unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(
+            std::fs::symlink_metadata(workdir.join(".git/minion/transcript.json.tmp")).is_err()
+        );
+    }
+
+    #[test]
+    fn refused_errors_are_reported_as_unreadable_not_fatal() {
+        for error in [
+            rustix::io::Errno::LOOP,
+            rustix::io::Errno::NOTDIR,
+            rustix::io::Errno::ISDIR,
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::PERM,
+        ] {
+            assert!(is_refused(&error), "{error:?}");
+        }
+        assert!(!is_refused(&rustix::io::Errno::NOENT));
+        assert!(is_missing(&rustix::io::Errno::NOENT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_minion_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let elsewhere = workdir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::create_dir_all(workdir.join(".git")).unwrap();
+        symlink(&elsewhere, workdir.join(".git/minion")).unwrap();
+
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        let error = transcript.initialize().unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("not a real directory"), "{text}");
+        assert!(text.contains("refusing to follow symlinks"), "{text}");
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing may be written through the symlinked directory"
+        );
+    }
+
+    fn transcript_edit_command(command: &str) -> Value {
+        tool_call_reply("call-1", "bash", &json!({"command": command}).to_string())
+    }
+
+    #[tokio::test]
+    async fn model_edit_of_transcript_is_sent_on_the_next_request() {
+        let command = r#"printf '%s' '[{"role":"user","content":"short context"}]' > .git/minion/transcript.json"#;
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "short context");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "call-1");
+        assert_eq!(
+            messages[4]["content"],
+            "[harness] loaded your edited transcript.json (2 -> 1 items)."
+        );
+        assert!(
+            messages[5]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[harness] turn 1 | context 10 tokens"),
+            "{messages:?}"
+        );
+        assert!(
+            !requests[1].body.to_string().contains("fix the thing"),
+            "the original task message was edited out: {}",
+            requests[1].body
+        );
+
+        // The final transcript on disk starts with the model's edited message
+        // and ends with the final assistant reply.
+        let disk: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(TRANSCRIPT_RELATIVE_PATH)).unwrap(),
+        )
+        .unwrap();
+        let items = disk.as_array().unwrap();
+        assert_eq!(items[0]["content"], "short context");
+        assert_eq!(items.last().unwrap()["role"], "assistant");
+        assert_eq!(items.last().unwrap()["content"], "done");
+    }
+
+    #[tokio::test]
+    async fn invalid_transcript_edit_keeps_the_previous_transcript() {
+        let command = "printf 'not json' > .git/minion/transcript.json";
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "fix the thing");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[3]["role"], "tool");
+        let note = messages[4]["content"].as_str().unwrap();
+        assert!(
+            note.starts_with("[harness] transcript.json was edited but could not be loaded"),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("; the previous transcript is used."),
+            "{note}"
+        );
+        assert_eq!(messages[5]["role"], "user");
+
+        // The file is valid JSON again and holds the previous items plus notes.
+        let disk: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(TRANSCRIPT_RELATIVE_PATH)).unwrap(),
+        )
+        .unwrap();
+        assert!(disk.as_array().unwrap().len() >= 6, "{disk}");
+    }
+
+    #[tokio::test]
+    async fn rejected_transcript_edit_is_restored_and_retried_once() {
+        let command = r#"printf '%s' '[{"role":"user","content":"short context"}]' > .git/minion/transcript.json"#;
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::error(
+                400,
+                "Bad Request",
+                json!({"error": {"code": 400, "message": "messages: tool call id call-1 has no tool response"}}),
+            ),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "one rejected call and one retry");
+
+        // Request 2 carried the edited transcript.
+        let edited = requests[1].body["messages"].as_array().unwrap();
+        assert_eq!(edited[1]["content"], "short context");
+
+        // Request 3 carries the restored transcript and the rejection note.
+        let retried = requests[2].body["messages"].as_array().unwrap();
+        assert_eq!(retried[0]["role"], "system");
+        assert_eq!(retried[1]["content"], "fix the thing");
+        assert_eq!(retried[2]["role"], "assistant");
+        assert_eq!(retried[2]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(retried[3]["role"], "tool");
+        assert_eq!(retried[3]["tool_call_id"], "call-1");
+        assert_eq!(
+            retried[4]["content"],
+            "[harness] your edited transcript was rejected by the API (HTTP 400: messages: tool call id call-1 has no tool response); the previous transcript was restored."
+        );
+        assert_eq!(retried.len(), 5);
+        assert!(
+            retried
+                .iter()
+                .all(|message| message["content"] != "short context"),
+            "{retried:?}"
+        );
+
+        // The restored transcript was written back to disk.
+        let disk = message_texts(&read_transcript(tmp.path()));
+        assert_eq!(disk[0], "fix the thing");
+        assert!(disk[3].contains("the previous transcript was restored."));
+        assert_eq!(disk.last().unwrap(), "done");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_edit_becomes_the_snapshot_for_a_later_rejection() {
+        let edit_one =
+            r#"printf '%s' '[{"role":"user","content":"edit one"}]' > .git/minion/transcript.json"#;
+        let edit_two =
+            r#"printf '%s' '[{"role":"user","content":"edit two"}]' > .git/minion/transcript.json"#;
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(edit_one)),
+            MockReply::ok(tool_call_reply(
+                "call-2",
+                "bash",
+                &json!({"command": edit_two}).to_string(),
+            )),
+            MockReply::error(
+                400,
+                "Bad Request",
+                json!({"error": {"code": 400, "message": "invalid tool history"}}),
+            ),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        // Request 3 sent the second edit; request 4 restores the first edit
+        // (which the API accepted in request 2) plus turn 2's items and a note.
+        let edited = requests[2].body["messages"].as_array().unwrap();
+        assert_eq!(edited[1]["content"], "edit two");
+        let retried = requests[3].body["messages"].as_array().unwrap();
+        assert_eq!(retried[0]["role"], "system");
+        assert_eq!(retried[1]["content"], "edit one");
+        assert_eq!(retried[2]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(retried[3]["tool_call_id"], "call-1");
+        assert_eq!(
+            retried[4]["content"],
+            "[harness] loaded your edited transcript.json (2 -> 1 items)."
+        );
+        assert!(
+            retried[5]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[harness] turn 1 | context"),
+            "{retried:?}"
+        );
+        assert_eq!(retried[6]["tool_calls"][0]["id"], "call-2");
+        assert_eq!(retried[7]["tool_call_id"], "call-2");
+        assert_eq!(
+            retried[8]["content"],
+            "[harness] your edited transcript was rejected by the API (HTTP 400: invalid tool history); the previous transcript was restored."
+        );
+        assert_eq!(retried.len(), 9);
+        assert!(
+            retried
+                .iter()
+                .all(|message| message["content"] != "edit two")
+        );
+        assert!(
+            retried
+                .iter()
+                .all(|message| message["content"] != "fix the thing")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_transcript_edit_is_retried_only_once() {
+        let command = r#"printf '%s' '[{"role":"user","content":"short context"}]' > .git/minion/transcript.json"#;
+        let rejection = json!({"error": {"code": 400, "message": "invalid tool history"}});
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::error(400, "Bad Request", rejection.clone()),
+            MockReply::error(400, "Bad Request", rejection),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let err = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+
+        let text = error_text(err);
+        assert!(text.contains("model request failed"), "{text}");
+        assert!(text.contains("invalid tool history"), "{text}");
+        assert_eq!(mock.requests().len(), 3, "no second revert-retry");
+        let disk = message_texts(&read_transcript(tmp.path()));
+        assert_eq!(disk[0], "fix the thing");
+        assert!(disk[3].contains("the previous transcript was restored."));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_cannot_point_transcript_at_a_host_file() {
+        let command = "ln -sf /etc/hostname .git/minion/transcript.json";
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        // The original task is still there; the symlink edit was refused with a
+        // note instead of reading /etc/hostname into the transcript.
+        assert_eq!(messages[1]["content"], "fix the thing");
+        let note = messages[4]["content"].as_str().unwrap();
+        assert!(
+            note.contains("could not be loaded (not a regular file)"),
+            "{note}"
+        );
+        let path = tmp.path().join(TRANSCRIPT_RELATIVE_PATH);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            metadata.file_type().is_file(),
+            "the transcript must be a regular file after saving"
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_limit_stops_before_running_tools() {
+        let mut reply =
+            tool_call_reply("call-1", "bash", r#"{"command":"touch should-not-exist"}"#);
+        reply["usage"]["cost"] = json!(0.05);
+        let mock = MockModel::start(vec![
+            MockReply::ok(reply),
+            MockReply::ok(text_reply("unused")),
+        ])
+        .await;
+        let mut cfg = host_config(&mock.url);
+        cfg.agent.max_cost_usd = Some(0.01);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let err = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+
+        let text = error_text(err);
+        assert!(text.contains("cost limit exceeded"), "{text}");
+        assert!(text.contains("$0.0500 > $0.0100"), "{text}");
+        assert_eq!(mock.requests().len(), 1, "no further model request");
+        assert!(
+            !tmp.path().join("should-not-exist").exists(),
+            "tool must not run once the budget is exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_limit_accumulates_across_turns_and_allows_the_final_reply() {
+        let mut first = tool_call_reply("call-1", "bash", r#"{"command":"true"}"#);
+        first["usage"] = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "cost": 0.004
+        });
+        let mut second = tool_call_reply("call-2", "bash", r#"{"command":"true"}"#);
+        second["usage"] = json!({
+            "prompt_tokens": 250,
+            "completion_tokens": 20,
+            "total_tokens": 270,
+            "prompt_tokens_details": {"cached_tokens": 100},
+            "cost": 0.006
+        });
+        let mock = MockModel::start(vec![
+            MockReply::ok(first),
+            MockReply::ok(second),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let mut cfg = host_config(&mock.url);
+        // 0.004 + 0.006 stays within the budget before turn 3's tools; the final
+        // reply (0.0125 more) ends the attempt successfully.
+        cfg.agent.max_cost_usd = Some(0.02);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2].body["messages"].as_array().unwrap();
+        let statuses: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|content| content.starts_with("[harness] turn "))
+            .collect();
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(
+            statuses[0].starts_with(
+                "[harness] turn 1 | context 100 tokens | total in 100 (cached 40) out 10 tokens | $0.00 | "
+            ),
+            "{}",
+            statuses[0]
+        );
+        assert!(
+            statuses[1].starts_with(
+                "[harness] turn 2 | context 250 tokens | total in 350 (cached 140) out 30 tokens | $0.01 | "
+            ),
+            "{}",
+            statuses[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_usage_reports_cost_unknown_in_the_status_line() {
+        let mock = MockModel::start(vec![
+            MockReply::ok(tool_call_reply("call-1", "bash", r#"{"command":"true"}"#)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        let requests = mock.requests();
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        let status = messages[4]["content"].as_str().unwrap();
+        assert!(
+            status.contains("| cost unknown | ") && status.ends_with(" min elapsed"),
+            "{status}"
+        );
     }
 }
