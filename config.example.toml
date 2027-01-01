@@ -158,7 +158,9 @@ verify_command = []
 backend = "host"
 
 # Container image for backend = "container". It must contain git and the
-# agent CLI/toolchain. The repository is bind-mounted at /work.
+# agent CLI/toolchain, and in host mode bash and /bin/sh (each host-mode
+# attempt runs its bash tool calls and verify_command in one container that is
+# removed when the attempt ends). The repository is bind-mounted at /work.
 # image = "ubuntu:24.04"
 
 # Container runtime for backend = "container": "docker" or "podman".

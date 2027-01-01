@@ -4,7 +4,7 @@ use crate::config::{AgentMode, Config};
 use crate::github::PullRequest;
 use crate::host_agent;
 use crate::prompt::build_prompt;
-use crate::sandbox::{CommandOutput, Sandbox, prompt_argv};
+use crate::sandbox::{CommandOutput, Sandbox, SandboxSession, prompt_argv};
 use crate::workspace::Workspace;
 
 /// How much of the failing command's stderr/stdout tail goes into feedback.
@@ -150,12 +150,29 @@ async fn run_one_attempt(
             let Some(api_key) = api_key else {
                 return AttemptOutcome::Retry("host agent API key not configured".to_string());
             };
-            if let Err(err) =
-                host_agent::run_attempt(workspace.path(), cfg, sandbox, api_key, &prompt, timeout)
-                    .await
-            {
-                return AttemptOutcome::Retry(format!("host agent failed: {err:#}"));
-            }
+            // A host-mode attempt shares one sandbox session: the model's
+            // commands and the verification command run in the same session,
+            // and the session is always finished before returning.
+            let mut session = match sandbox.session(workspace.path()).await {
+                Ok(session) => session,
+                Err(err) => {
+                    return AttemptOutcome::Retry(format!(
+                        "host agent failed to start sandbox session: {err:#}"
+                    ));
+                }
+            };
+            let outcome =
+                run_host_attempt(workspace, cfg, &mut session, api_key, &prompt, timeout).await;
+            // Finish the session on every path (errors, timeouts, success)
+            // before touching the remote, then push as usual.
+            session.finish().await;
+            return match outcome {
+                AttemptOutcome::Succeeded(new_head) => match workspace.push(token).await {
+                    Ok(()) => AttemptOutcome::Succeeded(new_head),
+                    Err(err) => AttemptOutcome::PushFailed(format!("failed to push: {err:#}")),
+                },
+                other => other,
+            };
         }
         AgentMode::External => {
             let (argv, stdin) = prompt_argv(&cfg.agent.command, &prompt);
@@ -213,6 +230,56 @@ async fn run_one_attempt(
         Ok(()) => AttemptOutcome::Succeeded(new_head),
         Err(err) => AttemptOutcome::PushFailed(format!("failed to push: {err:#}")),
     }
+}
+
+/// Runs one host-mode attempt inside its sandbox session: the model loop,
+/// then the new-commit and verification checks (verification runs through
+/// the same session, so it sees tools installed during the attempt). On
+/// success the returned `Succeeded(new_head)` means "verified and ready to
+/// push"; the caller finishes the session and pushes. The session is never
+/// finished here.
+async fn run_host_attempt(
+    workspace: &Workspace,
+    cfg: &Config,
+    session: &mut SandboxSession,
+    api_key: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> AttemptOutcome {
+    if let Err(err) =
+        host_agent::run_attempt(workspace.path(), cfg, session, api_key, prompt, timeout).await
+    {
+        return AttemptOutcome::Retry(format!("host agent failed: {err:#}"));
+    }
+
+    let new_head = match workspace.new_head().await {
+        Ok(Some(sha)) => sha,
+        Ok(None) => return AttemptOutcome::Retry("agent made no new commit".to_string()),
+        Err(err) => return AttemptOutcome::Retry(format!("{err:#}")),
+    };
+
+    if !cfg.agent.verify_command.is_empty() {
+        match session.run(&cfg.agent.verify_command, None, timeout).await {
+            Err(err) => {
+                return AttemptOutcome::Retry(format!("verification failed to run: {err:#}"));
+            }
+            Ok(out) if out.timed_out => {
+                return AttemptOutcome::Retry(with_output_tail(
+                    "verification command timed out",
+                    &out,
+                ));
+            }
+            Ok(out) if !out.success => {
+                return AttemptOutcome::Retry(with_output_tail(
+                    &format!("verification command exited with code {:?}", out.exit_code),
+                    &out,
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+
+    AttemptOutcome::Succeeded(new_head)
 }
 
 fn with_output_tail(headline: &str, out: &CommandOutput) -> String {

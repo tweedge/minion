@@ -456,6 +456,8 @@ struct ConfigSpec {
     agent_max_cost_usd: Option<f64>,
     verify_command: Vec<String>,
     max_attempts: u32,
+    sandbox_backend: &'static str,
+    sandbox_runtime: Option<String>,
 }
 
 impl Default for ConfigSpec {
@@ -476,6 +478,8 @@ impl Default for ConfigSpec {
             agent_max_cost_usd: None,
             verify_command: Vec::new(),
             max_attempts: 2,
+            sandbox_backend: "custom",
+            sandbox_runtime: None,
         }
     }
 }
@@ -498,6 +502,15 @@ fn load_config(dir: &Path, api_url: &str, git_base_url: &str, spec: &ConfigSpec)
         let verify = serde_json::to_string(&spec.verify_command).unwrap();
         agent_extra.push_str(&format!("verify_command = {verify}\n"));
     }
+    let sandbox = if spec.sandbox_backend == "container" {
+        let runtime = spec.sandbox_runtime.as_deref().unwrap_or("docker");
+        format!(
+            "[sandbox]\nbackend = \"container\"\nimage = \"example/agent:1\"\nruntime = \"{runtime}\"\n"
+        )
+    } else {
+        "[sandbox]\nbackend = \"custom\"\ncommand = [\"sh\", \"-c\", \"exec \\\"$@\\\"\", \"wrap\"]\n"
+            .to_string()
+    };
     let text = format!(
         r#"poll_interval_secs = 60
 state_dir = "state"
@@ -520,10 +533,7 @@ command = {command}
 max_attempts = {max_attempts}
 timeout_secs = 30
 {agent_extra}
-[sandbox]
-backend = "custom"
-command = ["sh", "-c", "exec \"$@\"", "wrap"]
-"#,
+{sandbox}"#,
         auto_merge = spec.auto_merge,
         agent = spec.agent,
         agent_mode = spec.agent_mode,
@@ -1631,4 +1641,215 @@ async fn host_agent_cost_limit_escalates_with_cost_error() {
     assert_eq!(model.requests().len(), 2, "one request per attempt");
     assert_eq!(fx.git.bare_head(), fx.git.head_oid);
     assert_eq!(fx.work_dir_entries(), 0);
+}
+
+/// Writes an executable fake container runtime that logs every call (args
+/// joined with `|`, one line per call) to `log`. `run -d` prints a fake
+/// container id, `exec` skips `-i`/`-w <dir>`/name and runs the command, and
+/// `rm -f` succeeds.
+#[cfg(unix)]
+fn fake_container_runtime(dir: &Path, log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-runtime");
+    let text = format!(
+        r#"#!/bin/sh
+log='{}'
+line=""
+for arg in "$@"; do
+  line="$line|$arg"
+done
+printf '%s\n' "$line" >> "$log"
+cmd="$1"
+shift
+case "$cmd" in
+  run)
+    echo "fake-container-id"
+    ;;
+  exec)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift ;;
+        -w) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    shift
+    exec "$@"
+    ;;
+  rm)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+        log.display()
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn runtime_calls(log: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            line.trim_start_matches('|')
+                .split('|')
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+// A container-backend host attempt runs every bash tool call and the
+// verification command in one container, then finishes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_agent_container_attempt_uses_one_session_for_tools_and_verify() {
+    let fx = Fixture::new().await;
+    let log = fx.tmp.path().join("runtime.log");
+    let script = fake_container_runtime(fx.tmp.path(), &log);
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo state > .session-marker && echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+            ),
+        ),
+        (
+            200,
+            "OK",
+            model_tool_call_reply("call-2", "bash", r#"{"command":"cat .session-marker"}"#),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
+    fx.mock.set_prs(
+        "owner/repo",
+        vec![pr_node(
+            7,
+            BRANCH,
+            &fx.git.head_oid,
+            "UNSTABLE",
+            &[failed_check("test")],
+        )],
+    );
+    let spec = ConfigSpec {
+        agent: true,
+        agent_mode: "host",
+        agent_model: Some("test/model"),
+        agent_api_url: Some(model.url.clone()),
+        verify_command: strings(&[
+            "sh",
+            "-c",
+            "grep -q fixed file.txt && grep -q state .session-marker",
+        ]),
+        sandbox_backend: "container",
+        sandbox_runtime: Some(script.display().to_string()),
+        ..ConfigSpec::default()
+    };
+    let mut engine = fx.engine(&spec, false);
+
+    let summary = engine.run_once().await.unwrap();
+
+    assert_eq!(
+        summary,
+        RunSummary {
+            repos: 1,
+            prs: 1,
+            agent_succeeded: 1,
+            ..RunSummary::default()
+        }
+    );
+    let calls = runtime_calls(&log);
+    let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+    let execs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "exec").collect();
+    let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+    assert_eq!(
+        runs.len(),
+        1,
+        "one container for the whole attempt: {calls:?}"
+    );
+    assert_eq!(execs.len(), 3, "two tool calls and verify: {calls:?}");
+    assert_eq!(
+        removes.len(),
+        1,
+        "container removed after the attempt: {calls:?}"
+    );
+    let name = runs[0][runs[0].iter().position(|a| a == "--name").unwrap() + 1].clone();
+    for exec in &execs {
+        assert_eq!(exec[3], name, "every command runs in the same container");
+    }
+    assert_eq!(removes[0], &strings(&["rm", "-f", &name]));
+    assert_eq!(fx.work_dir_entries(), 0, "workspace must be cleaned up");
+}
+
+// Each host-mode attempt gets its own container, and every path (including
+// an attempt with no new commit) removes it; verify runs in the attempt's
+// container.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_agent_container_attempts_each_own_a_container_and_finish_it() {
+    let fx = Fixture::new().await;
+    let log = fx.tmp.path().join("runtime.log");
+    let script = fake_container_runtime(fx.tmp.path(), &log);
+    // Both attempts run one tool call but never commit, so both fail on the
+    // missing commit and each starts and finishes its own container.
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply("call-1", "bash", r#"{"command":"touch ran.txt"}"#),
+        ),
+        (200, "OK", model_text_reply("done")),
+        (
+            200,
+            "OK",
+            model_tool_call_reply("call-2", "bash", r#"{"command":"touch ran.txt"}"#),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
+    fx.mock.set_prs(
+        "owner/repo",
+        vec![pr_node(
+            7,
+            BRANCH,
+            &fx.git.head_oid,
+            "UNSTABLE",
+            &[failed_check("test")],
+        )],
+    );
+    let spec = ConfigSpec {
+        agent: true,
+        agent_mode: "host",
+        agent_model: Some("test/model"),
+        agent_api_url: Some(model.url.clone()),
+        sandbox_backend: "container",
+        sandbox_runtime: Some(script.display().to_string()),
+        max_attempts: 2,
+        ..ConfigSpec::default()
+    };
+    let mut engine = fx.engine(&spec, false);
+
+    let summary = engine.run_once().await.unwrap();
+
+    assert_eq!(summary.escalated, 1, "summary: {summary:?}");
+    let calls = runtime_calls(&log);
+    let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+    let execs = calls.iter().filter(|c| c[0] == "exec").count();
+    let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+    assert_eq!(runs.len(), 2, "one container per attempt: {calls:?}");
+    assert_eq!(execs, 2, "one tool call per attempt: {calls:?}");
+    assert_eq!(removes.len(), 2, "both containers removed: {calls:?}");
+    let first = runs[0][runs[0].iter().position(|a| a == "--name").unwrap() + 1].clone();
+    let second = runs[1][runs[1].iter().position(|a| a == "--name").unwrap() + 1].clone();
+    assert_ne!(first, second, "attempt containers must not be reused");
+    assert_eq!(removes[0], &strings(&["rm", "-f", &first]));
+    assert_eq!(removes[1], &strings(&["rm", "-f", &second]));
+    assert_eq!(fx.work_dir_entries(), 0, "workspace must be cleaned up");
 }

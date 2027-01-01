@@ -21,7 +21,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, rename
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::sandbox::{CommandOutput, Sandbox};
+use crate::sandbox::{CommandOutput, SandboxSession};
 
 /// Longest tool output (in characters) sent back to the model; longer output
 /// is truncated in the middle so the start and the end both stay visible.
@@ -64,7 +64,7 @@ After each turn the framework appends one line with the turn number, the current
 pub async fn run_attempt(
     workdir: &Path,
     cfg: &Config,
-    sandbox: &Sandbox,
+    session: &mut SandboxSession,
     api_key: &str,
     task_prompt: &str,
     timeout: Duration,
@@ -158,7 +158,7 @@ pub async fn run_attempt(
         transcript.append_assistant(assistant)?;
         for call in tool_calls {
             let remaining = remaining_time(deadline, timeout)?;
-            let result = execute_tool_call(workdir, sandbox, cfg, call, remaining, turn).await;
+            let result = execute_tool_call(session, cfg, call, remaining, turn).await;
             transcript.append_tool_result(Message::tool_response_named(
                 call.id(),
                 call.name(),
@@ -333,8 +333,7 @@ fn parse_bash_arguments(raw: &str, default_timeout_secs: u64) -> Result<BashArgu
 }
 
 async fn execute_tool_call(
-    workdir: &Path,
-    sandbox: &Sandbox,
+    session: &mut SandboxSession,
     cfg: &Config,
     call: &ToolCall,
     remaining: Duration,
@@ -367,7 +366,7 @@ async fn execute_tool_call(
         arguments.command.clone(),
     ];
     let started = Instant::now();
-    match sandbox.run(workdir, &argv, None, timeout).await {
+    match session.run(&argv, None, timeout).await {
         Ok(out) => {
             let elapsed = started.elapsed();
             eprintln!(
@@ -1005,6 +1004,7 @@ fn truncate_end(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::config::{AgentConfig, AgentMode};
+    use crate::sandbox::Sandbox;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1473,11 +1473,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1603,11 +1604,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1638,11 +1640,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1682,11 +1685,12 @@ mod tests {
         )
         .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1715,11 +1719,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "bad-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1751,11 +1756,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1777,11 +1783,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1825,11 +1832,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1858,11 +1866,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1892,11 +1901,12 @@ mod tests {
         cfg.agent.bash_timeout_secs = 1;
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1921,12 +1931,13 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
         let started = Instant::now();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(1),
@@ -1965,11 +1976,12 @@ mod tests {
         cfg.agent.max_turns = 2;
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -1999,11 +2011,12 @@ mod tests {
         cfg.agent.max_turns = 2;
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2032,11 +2045,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2054,11 +2068,12 @@ mod tests {
         cfg.agent.model = None;
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2580,11 +2595,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2643,11 +2659,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2697,11 +2714,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2768,11 +2786,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2835,11 +2854,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2868,11 +2888,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2913,11 +2934,12 @@ mod tests {
         cfg.agent.max_cost_usd = Some(0.01);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let err = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -2965,11 +2987,12 @@ mod tests {
         cfg.agent.max_cost_usd = Some(0.02);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         let reply = run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -3013,11 +3036,12 @@ mod tests {
         let cfg = host_config(&mock.url);
         let sandbox = host_sandbox();
         let tmp = tempfile::tempdir().unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
 
         run_attempt(
             tmp.path(),
             &cfg,
-            &sandbox,
+            &mut session,
             "test-key",
             "fix the thing",
             Duration::from_secs(30),
@@ -3031,6 +3055,163 @@ mod tests {
         assert!(
             status.contains("| cost unknown | ") && status.ends_with(" min elapsed"),
             "{status}"
+        );
+    }
+
+    /// Writes an executable fake container runtime that logs each call (args
+    /// joined with `|`, one line per call) to `log`: `run -d` prints a fake
+    /// container id, `exec` skips `-i`/`-w /work`/name and runs the command.
+    #[cfg(unix)]
+    fn fake_runtime(dir: &Path, log: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-runtime");
+        let text = format!(
+            r#"#!/bin/sh
+log='{}'
+line=""
+for arg in "$@"; do
+  line="$line|$arg"
+done
+printf '%s\n' "$line" >> "$log"
+cmd="$1"
+shift
+case "$cmd" in
+  run)
+    echo "fake-container-id"
+    ;;
+  exec)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift ;;
+        -w) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    shift
+    exec "$@"
+    ;;
+  rm)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+            log.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn runtime_calls(log: &Path) -> Vec<Vec<String>> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                line.trim_start_matches('|')
+                    .split('|')
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_attempt_shares_one_container_across_bash_tool_calls() {
+        let mock = MockModel::start(vec![
+            MockReply::ok(tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo one"}"#,
+            )),
+            MockReply::ok(tool_call_reply(
+                "call-2",
+                "bash",
+                r#"{"command":"echo two"}"#,
+            )),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path().join("owner-repo-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let log = tmp.path().join("runtime.log");
+        let runtime = fake_runtime(tmp.path(), &log);
+        let sandbox = Sandbox::new(
+            &crate::config::SandboxConfig {
+                backend: crate::config::SandboxBackend::Container,
+                image: Some("example/agent:1".to_string()),
+                runtime: Some(runtime.display().to_string()),
+                ..crate::config::SandboxConfig::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let mut session = sandbox.session(&workdir).await.unwrap();
+
+        let reply = run_attempt(
+            &workdir,
+            &cfg,
+            &mut session,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "done");
+        session.finish().await;
+
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        let execs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "exec").collect();
+        let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+        assert_eq!(runs.len(), 1, "{calls:?}");
+        assert_eq!(execs.len(), 2, "{calls:?}");
+        assert_eq!(removes.len(), 1, "{calls:?}");
+
+        let start = runs[0];
+        let name = start[start.iter().position(|a| a == "--name").unwrap() + 1].clone();
+        for exec in &execs {
+            assert_eq!(
+                exec[3], name,
+                "both tool calls must exec in the same container"
+            );
+        }
+        assert_eq!(removes[0], &vec!["rm".to_string(), "-f".to_string(), name]);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2].body["messages"].as_array().unwrap();
+        let first = messages[3]["content"].as_str().unwrap();
+        assert!(first.contains("one\n[exit 0,"), "{first}");
+        let second = messages[6]["content"].as_str().unwrap();
+        assert!(second.contains("two\n[exit 0,"), "{second}");
+
+        // A second attempt with a new session uses a different container.
+        let mock2 = MockModel::start(vec![MockReply::ok(text_reply("second"))]).await;
+        let cfg2 = host_config(&mock2.url);
+        let mut session2 = sandbox.session(&workdir).await.unwrap();
+        let reply = run_attempt(
+            &workdir,
+            &cfg2,
+            &mut session2,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "second");
+        session2.finish().await;
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(
+            runs.len(),
+            1,
+            "no tool call in the second attempt: no container started"
         );
     }
 }

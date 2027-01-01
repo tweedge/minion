@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +15,31 @@ use crate::config::{SandboxBackend, SandboxConfig};
 /// are aborted after this grace period instead of hanging the run.
 const READER_GRACE: Duration = Duration::from_secs(1);
 const STDIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Starting a session container may have to pull the image first, so it gets
+/// its own generous timeout instead of the caller's command timeout.
+const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bounded timeout for best-effort container removal (`rm -f`).
+const CONTAINER_REMOVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Label on every session container, so leftovers from a crashed daemon can
+/// be listed and removed by hand.
+pub const CONTAINER_LABEL: &str = "minion-maintainer=1";
+/// The session container's main process: a portable POSIX shell loop that
+/// keeps the container alive until it is removed.
+const CONTAINER_HOLD_COMMAND: &str = "while :; do sleep 3600; done";
+const CONTAINER_NAME_PREFIX: &str = "minion";
+const CONTAINER_NAME_FALLBACK: &str = "workspace";
+/// Longest container name the runtime accepts (also the DNS label limit).
+const CONTAINER_NAME_MAX_LEN: usize = 63;
+
+/// Sequence number part of every session container name, so two sessions in
+/// the same process (and concurrent minion processes, with the pid) never pick
+/// the same name. Names are never reused.
+static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_container_seq() -> u64 {
+    CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Captured result of one command executed in the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +82,20 @@ impl Sandbox {
         execute(cmd, stdin, timeout).await
     }
 
+    /// Creates a session for `workdir`. Host and custom sessions wrap
+    /// `run` unchanged; a container session lazily starts one detached
+    /// container on its first `run` and reuses it for every later command,
+    /// so tool state persists across commands. Construction itself runs
+    /// nothing. Callers must call `SandboxSession::finish` in every path;
+    /// cleanup cannot happen on drop because removal is asynchronous.
+    pub async fn session(&self, workdir: &Path) -> Result<SandboxSession> {
+        Ok(SandboxSession {
+            sandbox: self.clone(),
+            workdir: workdir.to_path_buf(),
+            container: None,
+        })
+    }
+
     async fn build_command(
         &self,
         workdir: &Path,
@@ -88,11 +128,141 @@ impl Sandbox {
             }
         };
 
-        let mut cmd = Command::new(&full[0]);
-        cmd.args(&full[1..]);
+        let mut cmd = command_from_argv(&full);
         cmd.current_dir(workdir);
         Ok(cmd)
     }
+}
+
+/// A running session container: the runtime that started it and its unique
+/// name. Each session owns its container; containers are never shared across
+/// attempts or workspaces, and names are never reused.
+#[derive(Debug)]
+struct SessionContainer {
+    runtime: String,
+    name: String,
+}
+
+/// One session of commands in a workspace. Host and custom backends delegate
+/// every `run` to the same one-shot execution as `Sandbox::run` (they already
+/// share the host environment). The container backend starts one detached
+/// container lazily on the first `run` and executes every command in it with
+/// `runtime exec`, so installed packages, caches, build outputs outside the
+/// bind mount and background jobs persist across commands.
+///
+/// The container is removed by `finish`, and replaced after a timed-out
+/// command. Cleanup on drop is not possible without async, so callers must
+/// call `finish()` on every path.
+#[derive(Debug)]
+pub struct SandboxSession {
+    sandbox: Sandbox,
+    workdir: PathBuf,
+    container: Option<SessionContainer>,
+}
+
+impl SandboxSession {
+    /// Runs `argv` in the session's workspace. On the container backend the
+    /// first call starts the session container; later calls exec into it. A
+    /// timed-out exec kills the client, force-removes the container (so the
+    /// in-container command does not survive) and clears the state so the
+    /// next call starts a fresh container. On timeout `timed_out` is set and
+    /// the partial output is returned like `Sandbox::run`.
+    pub async fn run(
+        &mut self,
+        argv: &[String],
+        stdin: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
+        ensure!(!argv.is_empty(), "sandbox command must not be empty");
+        if self.sandbox.config.backend != SandboxBackend::Container {
+            return self.sandbox.run(&self.workdir, argv, stdin, timeout).await;
+        }
+
+        if self.container.is_none() {
+            self.start_container().await?;
+        }
+        let container = self.container.as_ref().expect("container was just started");
+        let exec_argv =
+            container_exec_argv(&container.runtime, &container.name, argv, stdin.is_some());
+        let mut cmd = command_from_argv(&exec_argv);
+        cmd.current_dir(&self.workdir);
+        let output = execute(cmd, stdin, timeout).await?;
+        if output.timed_out {
+            // The CLI client was killed, but the in-container process may
+            // still be running. Remove the container so nothing survives and
+            // the next call starts a fresh one.
+            self.remove_container().await;
+        }
+        Ok(output)
+    }
+
+    /// Removes the session container, if one was started. Best effort:
+    /// errors are ignored and the state is always cleared, so calling
+    /// `finish` again is a no-op. Must be called on every path, including
+    /// errors and timeouts.
+    pub async fn finish(&mut self) {
+        self.remove_container().await;
+    }
+
+    async fn start_container(&mut self) -> Result<()> {
+        let runtime = resolve_runtime(self.sandbox.config.runtime.as_deref()).await?;
+        let uid = host_id("-u")?;
+        let gid = host_id("-g")?;
+        let env_names = forwarded_env_names(&self.sandbox.env_allowlist, |name| {
+            std::env::var_os(name).is_some()
+        });
+        let name = container_name(&self.workdir, std::process::id(), next_container_seq());
+        let start_argv = container_start_argv(
+            &runtime,
+            &self.sandbox.config,
+            &self.workdir,
+            &name,
+            &uid,
+            &gid,
+            &env_names,
+        )?;
+        let mut cmd = command_from_argv(&start_argv);
+        cmd.current_dir(&self.workdir);
+        // The first start may pull the image, so it gets its own timeout.
+        let output = execute(cmd, None, CONTAINER_START_TIMEOUT)
+            .await
+            .with_context(|| format!("failed to start sandbox container {name}"))?;
+        if !output.success {
+            // Include stderr; never echo stdout, which holds the container id.
+            let detail = if output.timed_out {
+                format!("timed out after {}s", CONTAINER_START_TIMEOUT.as_secs())
+            } else {
+                let stderr = output.stderr.trim();
+                if stderr.is_empty() {
+                    format!("exit code {:?}", output.exit_code)
+                } else {
+                    format!("exit code {:?}: {stderr}", output.exit_code)
+                }
+            };
+            bail!("failed to start sandbox container {name}: {detail}");
+        }
+        self.container = Some(SessionContainer { runtime, name });
+        Ok(())
+    }
+
+    /// Force-removes the session container, ignoring every error. Clears the
+    /// state first so a failed removal is never retried by `finish`. Runs in
+    /// the process's current directory, since the workspace may already be
+    /// gone when `finish` is called.
+    async fn remove_container(&mut self) {
+        let Some(container) = self.container.take() else {
+            return;
+        };
+        let argv = container_remove_argv(&container.runtime, &container.name);
+        let cmd = command_from_argv(&argv);
+        let _ = execute(cmd, None, CONTAINER_REMOVE_TIMEOUT).await;
+    }
+}
+
+fn command_from_argv(argv: &[String]) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd
 }
 
 fn validate(cfg: &SandboxConfig) -> Result<()> {
@@ -205,6 +375,129 @@ fn container_argv(
     full.push(image.to_string());
     full.extend(argv.iter().cloned());
     Ok(full)
+}
+
+/// Builds the argv that starts a detached session container: one long-lived
+/// shell loop keeps it alive (`--rm` removes it when that process ends or the
+/// container is force-removed). Workdir, user, HOME and forwarded env names
+/// are set on the container, so later `exec` calls inherit them.
+#[allow(clippy::too_many_arguments)]
+pub fn container_start_argv(
+    runtime: &str,
+    cfg: &SandboxConfig,
+    workdir: &Path,
+    name: &str,
+    uid: &str,
+    gid: &str,
+    env_names: &[String],
+) -> Result<Vec<String>> {
+    let image = cfg
+        .image
+        .as_deref()
+        .filter(|image| !image.trim().is_empty())
+        .context("sandbox.image is required when sandbox.backend is \"container\"")?;
+
+    let mut full = vec![
+        runtime.to_string(),
+        "run".to_string(),
+        "--rm".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        name.to_string(),
+        "--label".to_string(),
+        CONTAINER_LABEL.to_string(),
+        "--user".to_string(),
+        format!("{uid}:{gid}"),
+        "-v".to_string(),
+        format!("{}:/work", workdir.display()),
+        "-w".to_string(),
+        "/work".to_string(),
+        "-e".to_string(),
+        "HOME=/tmp".to_string(),
+    ];
+    full.extend(cfg.extra_args.iter().cloned());
+    for env_name in env_names {
+        full.push("-e".to_string());
+        full.push(env_name.clone());
+    }
+    full.push(image.to_string());
+    // `sh -c` is portable across images that provide /bin/sh.
+    full.push("sh".to_string());
+    full.push("-c".to_string());
+    full.push(CONTAINER_HOLD_COMMAND.to_string());
+    Ok(full)
+}
+
+/// Builds the argv that executes a command in an existing session container.
+/// The working directory and environment were set when the container started
+/// and are inherited by `exec`; `-i` is added when stdin is piped.
+pub fn container_exec_argv(
+    runtime: &str,
+    name: &str,
+    argv: &[String],
+    has_stdin: bool,
+) -> Vec<String> {
+    let mut full = vec![runtime.to_string(), "exec".to_string()];
+    if has_stdin {
+        full.push("-i".to_string());
+    }
+    full.push("-w".to_string());
+    full.push("/work".to_string());
+    full.push(name.to_string());
+    full.extend(argv.iter().cloned());
+    full
+}
+
+/// Builds the argv that force-removes a session container (used by `finish`
+/// and after a timed-out exec).
+pub fn container_remove_argv(runtime: &str, name: &str) -> Vec<String> {
+    vec![
+        runtime.to_string(),
+        "rm".to_string(),
+        "-f".to_string(),
+        name.to_string(),
+    ]
+}
+
+/// Builds a unique, valid container name for a session: `minion-<sanitized
+/// workdir>-<pid>-<seq>`. The workspace directory's file name is sanitized by
+/// lowercasing ASCII letters, replacing every other character (non-ASCII or
+/// outside `[a-z0-9]`) with `-`, and trimming leading and trailing `-`; an
+/// empty result falls back to `workspace`. The sanitized part is capped so the
+/// whole name is at most 63 characters, and trailing `-` are trimmed again
+/// after the cut. Names are never reused.
+pub fn container_name(workdir: &Path, pid: u32, seq: u64) -> String {
+    let raw = workdir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base = sanitized.trim_matches('-');
+    let base = if base.is_empty() {
+        CONTAINER_NAME_FALLBACK
+    } else {
+        base
+    };
+    let suffix = format!("-{pid}-{seq}");
+    let fixed = CONTAINER_NAME_PREFIX.len() + 1 + suffix.len();
+    let max_base = CONTAINER_NAME_MAX_LEN.saturating_sub(fixed);
+    let mut trimmed = base.chars().take(max_base).collect::<String>();
+    while trimmed.ends_with('-') {
+        trimmed.pop();
+    }
+    if trimmed.is_empty() {
+        trimmed = CONTAINER_NAME_FALLBACK.to_string();
+    }
+    format!("{CONTAINER_NAME_PREFIX}-{trimmed}{suffix}")
 }
 
 /// Prepends the custom wrapper command, replacing `{workdir}` in every token.
@@ -751,5 +1044,626 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("sandbox.image"), "{err:#}");
+    }
+
+    #[test]
+    fn container_start_argv_starts_a_detached_labelled_container_with_a_hold_loop() {
+        let cfg = SandboxConfig {
+            backend: SandboxBackend::Container,
+            image: Some("ghcr.io/example/agent:1".to_string()),
+            runtime: None,
+            extra_args: strings(&["--network", "none"]),
+            command: Vec::new(),
+        };
+        let workdir = Path::new("/tmp/work/owner-repo-123");
+        let env_names = strings(&["PRESENT", "ALSO_PRESENT"]);
+        let full = container_start_argv(
+            "podman",
+            &cfg,
+            workdir,
+            "minion-owner-repo-123-42-7",
+            "1000",
+            "1001",
+            &env_names,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            strings(&[
+                "podman",
+                "run",
+                "--rm",
+                "-d",
+                "--name",
+                "minion-owner-repo-123-42-7",
+                "--label",
+                "minion-maintainer=1",
+                "--user",
+                "1000:1001",
+                "-v",
+                "/tmp/work/owner-repo-123:/work",
+                "-w",
+                "/work",
+                "-e",
+                "HOME=/tmp",
+                "--network",
+                "none",
+                "-e",
+                "PRESENT",
+                "-e",
+                "ALSO_PRESENT",
+                "ghcr.io/example/agent:1",
+                "sh",
+                "-c",
+                "while :; do sleep 3600; done",
+            ])
+        );
+
+        let cfg_no_image = SandboxConfig {
+            backend: SandboxBackend::Container,
+            ..SandboxConfig::default()
+        };
+        let err = container_start_argv(
+            "docker",
+            &cfg_no_image,
+            workdir,
+            "minion-x-1-1",
+            "0",
+            "0",
+            &[],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("sandbox.image"), "{err:#}");
+    }
+
+    #[test]
+    fn container_exec_and_remove_argv_build_the_expected_commands() {
+        let argv = strings(&["bash", "-lc", "echo hi"]);
+        assert_eq!(
+            container_exec_argv("podman", "minion-x-42-1", &argv, false),
+            strings(&[
+                "podman",
+                "exec",
+                "-w",
+                "/work",
+                "minion-x-42-1",
+                "bash",
+                "-lc",
+                "echo hi",
+            ])
+        );
+        assert_eq!(
+            container_exec_argv("docker", "minion-x-42-1", &argv, true),
+            strings(&[
+                "docker",
+                "exec",
+                "-i",
+                "-w",
+                "/work",
+                "minion-x-42-1",
+                "bash",
+                "-lc",
+                "echo hi",
+            ])
+        );
+        assert_eq!(
+            container_remove_argv("podman", "minion-x-42-1"),
+            strings(&["podman", "rm", "-f", "minion-x-42-1"])
+        );
+    }
+
+    #[test]
+    fn container_name_sanitizes_workdir_and_appends_pid_and_sequence() {
+        assert_eq!(
+            container_name(Path::new("/tmp/work/Owner-Repo_123.1"), 42, 7),
+            "minion-owner-repo-123-1-42-7"
+        );
+        // Every non-alphanumeric character becomes a dash; leading and
+        // trailing dashes are trimmed.
+        assert_eq!(
+            container_name(Path::new("/tmp/--My  Repo!!(v2)--"), 1, 2),
+            "minion-my--repo---v2-1-2"
+        );
+        // Non-ASCII characters also become dashes.
+        assert_eq!(
+            container_name(Path::new("/tmp/caf\u{e9} repo"), 9, 3),
+            "minion-caf--repo-9-3"
+        );
+        // A directory name with nothing usable falls back to "workspace".
+        assert_eq!(
+            container_name(Path::new("/tmp/---"), 5, 1),
+            "minion-workspace-5-1"
+        );
+        // A workdir without a file name also falls back.
+        assert_eq!(container_name(Path::new("/"), 5, 1), "minion-workspace-5-1");
+        assert_eq!(container_name(Path::new(""), 5, 1), "minion-workspace-5-1");
+
+        // Every name is a valid container name: at most 63 characters, no
+        // trailing dash, only lowercase alphanumerics and dashes, and unique
+        // per sequence number.
+        let long = format!("/tmp/{}", "A".repeat(200));
+        let name = container_name(Path::new(&long), 12345, 99);
+        assert!(name.len() <= 63, "{name} ({})", name.len());
+        assert!(name.starts_with("minion-aaa"), "{name}");
+        assert!(name.ends_with("-12345-99"), "{name}");
+        assert!(!name.ends_with('-'), "{name}");
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "{name}"
+        );
+        assert!(
+            name.chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        );
+
+        // The sanitized base gets 63 - len("minion-") - len("-7-8") = 52
+        // characters; a dash right at the cut is dropped so the trimmed base
+        // never ends in a dash before the suffix.
+        let cut = format!("/tmp/{}--{}", "a".repeat(52), "b".repeat(50));
+        let name = container_name(Path::new(&cut), 7, 8);
+        assert_eq!(name, format!("minion-{}-7-8", "a".repeat(52)));
+        assert_eq!(name.len(), 63, "{name}");
+
+        // A dash earlier than the cut stays inside the sanitized part.
+        let early = format!("/tmp/a-b-{}", "c".repeat(100));
+        let name = container_name(Path::new(&early), 7, 8);
+        assert!(name.starts_with("minion-a-b-c"), "{name}");
+
+        let other = container_name(Path::new("/tmp/work/Owner-Repo_123.1"), 42, 8);
+        assert_ne!(
+            container_name(Path::new("/tmp/work/Owner-Repo_123.1"), 42, 7),
+            other
+        );
+    }
+
+    #[test]
+    fn next_container_seq_increases_monotonically() {
+        let first = next_container_seq();
+        let second = next_container_seq();
+        assert!(second > first, "{first} then {second}");
+    }
+
+    #[tokio::test]
+    async fn resolve_runtime_keeps_configured_value_trimmed() {
+        assert_eq!(
+            resolve_runtime(Some("  /opt/fake-podman  ")).await.unwrap(),
+            "/opt/fake-podman"
+        );
+        assert_eq!(resolve_runtime(Some("docker")).await.unwrap(), "docker");
+    }
+
+    /// Writes an executable fake container runtime that logs each invocation
+    /// (args joined with `|`, one line per call) to `log` and behaves enough
+    /// like podman/docker for session tests: `run -d` prints a fake container
+    /// id (or fails with stderr when `fail_start` exists), `exec` skips the
+    /// flags and container name and runs the command, `rm` succeeds.
+    #[cfg(unix)]
+    fn fake_runtime(dir: &Path, log: &Path, fail_start: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-runtime");
+        let text = format!(
+            r#"#!/bin/sh
+log='{}'
+fail='{}'
+line=""
+for arg in "$@"; do
+  line="$line|$arg"
+done
+printf '%s\n' "$line" >> "$log"
+cmd="$1"
+shift
+case "$cmd" in
+  run)
+    if [ -e "$fail" ]; then
+      echo "image pull failed" >&2
+      exit 125
+    fi
+    echo "fake-container-id"
+    ;;
+  exec)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift ;;
+        -w) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    shift
+    exec "$@"
+    ;;
+  rm)
+    exit 0
+    ;;
+  --version)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+            log.display(),
+            fail_start.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn runtime_calls(log: &Path) -> Vec<Vec<String>> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                line.trim_start_matches('|')
+                    .split('|')
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn container_config(runtime: &Path) -> SandboxConfig {
+        SandboxConfig {
+            backend: SandboxBackend::Container,
+            image: Some("example/agent:1".to_string()),
+            runtime: Some(runtime.display().to_string()),
+            ..SandboxConfig::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_session_starts_lazily_reuses_the_container_and_finishes_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path().join("owner-repo-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let log = tmp.path().join("runtime.log");
+        let fail = tmp.path().join("fail-start");
+        let runtime = fake_runtime(tmp.path(), &log, &fail);
+        let sandbox = Sandbox::new(&container_config(&runtime), &[]).unwrap();
+
+        let mut session = sandbox.session(&workdir).await.unwrap();
+        assert!(
+            runtime_calls(&log).is_empty(),
+            "session creation must not start a container"
+        );
+
+        let first = session
+            .run(
+                &strings(&["sh", "-c", "echo one"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(first.success, "{first:?}");
+        assert_eq!(first.stdout, "one\n");
+
+        let second = session
+            .run(
+                &strings(&["sh", "-c", "echo two"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(second.success, "{second:?}");
+        assert_eq!(second.stdout, "two\n");
+
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        let execs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "exec").collect();
+        let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+        assert_eq!(runs.len(), 1, "{calls:?}");
+        assert_eq!(execs.len(), 2, "{calls:?}");
+        assert!(removes.is_empty(), "{calls:?}");
+
+        let start = runs[0];
+        assert!(start.contains(&"--rm".to_string()), "{start:?}");
+        assert!(start.contains(&"-d".to_string()), "{start:?}");
+        assert!(
+            start
+                .windows(2)
+                .any(|pair| pair == ["--label", "minion-maintainer=1"]),
+            "{start:?}"
+        );
+        let name_index = start.iter().position(|a| a == "--name").unwrap();
+        let name = start[name_index + 1].clone();
+        assert!(name.starts_with("minion-owner-repo-1-"), "{name}");
+        assert_eq!(start.last().unwrap(), "while :; do sleep 3600; done");
+        assert!(start.iter().any(|a| a == "sh"), "{start:?}");
+
+        for exec in &execs {
+            assert_eq!(exec[1], "-w");
+            assert_eq!(exec[2], "/work");
+            assert_eq!(exec[3], name, "both calls must use the same container");
+            assert_eq!(exec[4], "sh");
+        }
+
+        // finish removes the container once and is idempotent.
+        session.finish().await;
+        session.finish().await;
+        let calls = runtime_calls(&log);
+        let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+        assert_eq!(removes.len(), 1, "{calls:?}");
+        assert_eq!(removes[0], &strings(&["rm", "-f", &name]));
+        assert_eq!(
+            calls.iter().filter(|c| c[0] == "run").count(),
+            1,
+            "finish must not start anything"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_session_forwards_stdin_with_exec_dash_i() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("runtime.log");
+        let fail = tmp.path().join("fail-start");
+        let runtime = fake_runtime(tmp.path(), &log, &fail);
+        let sandbox = Sandbox::new(&container_config(&runtime), &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        let out = session
+            .run(
+                &strings(&["sh", "-c", "cat"]),
+                Some("abc"),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.stdout, "abc");
+
+        let calls = runtime_calls(&log);
+        let exec = calls.iter().find(|c| c[0] == "exec").unwrap();
+        assert_eq!(exec[1], "-i", "{exec:?}");
+        session.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_session_timeout_removes_the_container_and_restarts_next_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("runtime.log");
+        let fail = tmp.path().join("fail-start");
+        let runtime = fake_runtime(tmp.path(), &log, &fail);
+        let sandbox = Sandbox::new(&container_config(&runtime), &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        let started = Instant::now();
+        let out = session
+            .run(
+                &strings(&["sh", "-c", "exec sleep 5"]),
+                None,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(out.timed_out, "{out:?}");
+        assert!(!out.success, "{out:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timed out run took {elapsed:?}"
+        );
+
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+        assert_eq!(runs.len(), 1, "{calls:?}");
+        assert_eq!(removes.len(), 1, "{calls:?}");
+        let first_name = runs[0][runs[0].iter().position(|a| a == "--name").unwrap() + 1].clone();
+        assert_eq!(removes[0], &strings(&["rm", "-f", &first_name]));
+
+        // The next command starts a fresh container with a new name.
+        let out = session
+            .run(
+                &strings(&["sh", "-c", "echo back"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.stdout, "back\n");
+
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        let execs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "exec").collect();
+        assert_eq!(runs.len(), 2, "{calls:?}");
+        assert_eq!(execs.len(), 2, "{calls:?}");
+        let second_name = runs[1][runs[1].iter().position(|a| a == "--name").unwrap() + 1].clone();
+        assert_ne!(first_name, second_name, "names must not be reused");
+        assert_eq!(execs[1][3], second_name);
+        assert_eq!(
+            calls.iter().filter(|c| c[0] == "rm").count(),
+            1,
+            "no rm yet: the fresh container is still running"
+        );
+
+        session.finish().await;
+        let calls = runtime_calls(&log);
+        let removes: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "rm").collect();
+        assert_eq!(removes.len(), 2, "{calls:?}");
+        assert_eq!(removes[1], &strings(&["rm", "-f", &second_name]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_session_start_failure_reports_stderr_and_leaves_no_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("runtime.log");
+        let fail = tmp.path().join("fail-start");
+        std::fs::write(&fail, "stop").unwrap();
+        let runtime = fake_runtime(tmp.path(), &log, &fail);
+        let sandbox = Sandbox::new(&container_config(&runtime), &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        let err = session
+            .run(
+                &strings(&["sh", "-c", "true"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("failed to start sandbox container"), "{text}");
+        assert!(text.contains("image pull failed"), "{text}");
+        assert!(text.contains("125"), "{text}");
+        assert!(
+            !text.contains("fake-container-id"),
+            "container id on stdout must not be included: {text}"
+        );
+
+        // finish after a failed start does nothing; the next run retries the
+        // start with a new name.
+        session.finish().await;
+        let calls = runtime_calls(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0][0], "run");
+
+        std::fs::remove_file(&fail).unwrap();
+        let out = session
+            .run(
+                &strings(&["sh", "-c", "echo ok"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.stdout, "ok\n");
+        let calls = runtime_calls(&log);
+        let runs: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), 2, "{calls:?}");
+        let first = runs[0][runs[0].iter().position(|a| a == "--name").unwrap() + 1].clone();
+        let second = runs[1][runs[1].iter().position(|a| a == "--name").unwrap() + 1].clone();
+        assert_ne!(first, second);
+        session.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_session_finish_before_any_run_does_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("runtime.log");
+        let fail = tmp.path().join("fail-start");
+        let runtime = fake_runtime(tmp.path(), &log, &fail);
+        let sandbox = Sandbox::new(&container_config(&runtime), &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        session.finish().await;
+        assert!(runtime_calls(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn container_session_spawn_error_is_returned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            backend: SandboxBackend::Container,
+            image: Some("example/agent:1".to_string()),
+            runtime: Some("/nonexistent/minion-no-such-runtime".to_string()),
+            ..SandboxConfig::default()
+        };
+        let sandbox = Sandbox::new(&cfg, &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+        let err = session
+            .run(
+                &strings(&["bash", "-lc", "true"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("/nonexistent/minion-no-such-runtime"),
+            "{text}"
+        );
+        // finish after a failed start is a no-op and does not error.
+        session.finish().await;
+    }
+
+    #[tokio::test]
+    async fn host_session_delegates_to_one_shot_run_and_finish_is_a_noop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox = host_sandbox();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        let argv = strings(&["sh", "-c", "echo hello; echo err >&2; exit 3"]);
+        let out = session
+            .run(&argv, None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            CommandOutput {
+                exit_code: Some(3),
+                success: false,
+                timed_out: false,
+                stdout: "hello\n".to_string(),
+                stderr: "err\n".to_string(),
+            }
+        );
+
+        let stdin_out = session
+            .run(
+                &strings(&["sh", "-c", "pwd; cat"]),
+                Some("in"),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(stdin_out.success, "{stdin_out:?}");
+        let expected = std::fs::canonicalize(tmp.path()).unwrap();
+        let mut lines = stdin_out.stdout.lines();
+        let printed = std::path::PathBuf::from(lines.next().unwrap());
+        assert_eq!(std::fs::canonicalize(printed).unwrap(), expected);
+        assert_eq!(lines.next(), Some("in"));
+
+        let err = session
+            .run(&[], None, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
+
+        session.finish().await;
+        session.finish().await;
+    }
+
+    #[tokio::test]
+    async fn custom_session_runs_the_wrapper_for_every_command_like_one_shot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            backend: SandboxBackend::Custom,
+            command: strings(&["sh", "-c", "echo wrapper; exec \"$@\"", "wrap"]),
+            ..SandboxConfig::default()
+        };
+        let sandbox = Sandbox::new(&cfg, &[]).unwrap();
+        let mut session = sandbox.session(tmp.path()).await.unwrap();
+
+        let argv = strings(&["sh", "-c", "echo inner; cat"]);
+        let first = session
+            .run(&argv, Some("from-stdin"), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(first.success, "{first:?}");
+        assert_eq!(first.stdout, "wrapper\ninner\nfrom-stdin");
+
+        let second = session
+            .run(
+                &strings(&["sh", "-c", "echo again"]),
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(second.success, "{second:?}");
+        assert_eq!(second.stdout, "wrapper\nagain\n");
+
+        session.finish().await;
     }
 }
