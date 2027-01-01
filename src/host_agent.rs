@@ -701,10 +701,20 @@ impl Transcript {
         let raw =
             serde_json::to_vec_pretty(&self.items).context("failed to serialize the transcript")?;
         // Remove any leftover temp entry (a symlink planted by the model is
-        // unlinked itself, never its target).
+        // unlinked itself, never its target; an empty directory planted there
+        // is removed with REMOVEDIR).
         match unlinkat(&dir, TRANSCRIPT_TMP_FILE, AtFlags::empty()) {
             Ok(()) => {}
             Err(error) if is_missing(&error) => {}
+            Err(error) if error == rustix::io::Errno::ISDIR => {
+                match unlinkat(&dir, TRANSCRIPT_TMP_FILE, AtFlags::REMOVEDIR) {
+                    Ok(()) => {}
+                    Err(error) if is_missing(&error) => {}
+                    Err(error) => {
+                        return Err(error).context("failed to clear transcript temp directory");
+                    }
+                }
+            }
             Err(error) => return Err(error).context("failed to clear transcript temp file"),
         }
         let tmp = openat(
@@ -2502,6 +2512,19 @@ mod tests {
             super::read_transcript(workdir),
             TranscriptFile::Raw(_)
         ));
+
+        // A directory planted at the temp file path is cleared too.
+        std::fs::create_dir(workdir.join(".git/minion/transcript.json.tmp")).unwrap();
+        transcript.save().unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(
+            std::fs::symlink_metadata(workdir.join(".git/minion/transcript.json.tmp")).is_err()
+        );
     }
 
     #[test]
