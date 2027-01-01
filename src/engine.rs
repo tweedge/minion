@@ -16,6 +16,9 @@ pub struct Engine {
     state: StateStore,
     sandbox: Sandbox,
     token: String,
+    /// Model API key for `agent.mode = "host"`, read at startup; never passed
+    /// into the sandbox.
+    model_api_key: Option<String>,
     dry_run: bool,
 }
 
@@ -64,6 +67,7 @@ impl Engine {
         state: StateStore,
         sandbox: Sandbox,
         token: String,
+        model_api_key: Option<String>,
         dry_run: bool,
     ) -> Engine {
         Engine {
@@ -72,6 +76,7 @@ impl Engine {
             state,
             sandbox,
             token,
+            model_api_key,
             dry_run,
         }
     }
@@ -258,6 +263,7 @@ impl Engine {
             &self.cfg,
             &self.sandbox,
             &self.token,
+            self.model_api_key.as_deref(),
             prior_attempts,
         )
         .await;

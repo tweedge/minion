@@ -448,6 +448,148 @@ fn signal_during_a_pass_stops_cleanly_after_the_pass() {
     );
 }
 
+const HOST_CONFIG: &str = r#"poll_interval_secs = 1
+state_dir = "state"
+
+[github]
+token_env = "MINION_TEST_TOKEN"
+api_url = "http://127.0.0.1:1"
+owners = ["tweedge"]
+trusted_authors = ["tweedge"]
+
+[agent]
+enabled = true
+mode = "host"
+model = "test/model"
+api_url = "http://127.0.0.1:1"
+
+[sandbox]
+backend = "host"
+"#;
+
+#[test]
+fn host_mode_with_missing_model_api_key_exits_two_naming_the_env_var() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), HOST_CONFIG);
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "stdout: {}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.starts_with("minion-maintainer: "), "stderr: {err}");
+    assert!(
+        err.contains("environment variable OPENROUTER_API_KEY is not set or empty"),
+        "stderr: {err}"
+    );
+    // The key is read before startup creates the state directory.
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn host_mode_with_blank_model_api_key_exits_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), HOST_CONFIG);
+
+    for value in ["", "   "] {
+        let output = bin()
+            .arg("--config")
+            .arg(&path)
+            .arg("run")
+            .arg("--once")
+            .env("MINION_TEST_TOKEN", "test-token")
+            .env("OPENROUTER_API_KEY", value)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "value {value:?}: {}",
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            err.contains("environment variable OPENROUTER_API_KEY is not set or empty"),
+            "value {value:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn host_mode_uses_configured_api_key_env_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &HOST_CONFIG.replace(
+            "model = \"test/model\"\n",
+            "model = \"test/model\"\napi_key_env = \"MINION_TEST_MODEL_KEY\"\n",
+        ),
+    );
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env_remove("MINION_TEST_MODEL_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("environment variable MINION_TEST_MODEL_KEY is not set or empty"),
+        "stderr: {err}"
+    );
+}
+
+#[test]
+fn host_mode_with_model_api_key_reaches_repository_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), HOST_CONFIG);
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env("OPENROUTER_API_KEY", "test-model-key")
+        .output()
+        .unwrap();
+    assert_repository_resolution_failed(&output);
+}
+
+#[test]
+fn host_mode_without_model_exits_two_naming_the_config_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &HOST_CONFIG.replace("model = \"test/model\"\n", ""),
+    );
+
+    let output = bin()
+        .arg("--config")
+        .arg(&path)
+        .arg("run")
+        .arg("--once")
+        .env("MINION_TEST_TOKEN", "test-token")
+        .env("OPENROUTER_API_KEY", "test-model-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("agent.model"), "stderr: {err}");
+}
+
 #[test]
 fn example_config_loads() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");

@@ -1,7 +1,8 @@
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{AgentMode, Config};
 use crate::github::PullRequest;
+use crate::host_agent;
 use crate::prompt::build_prompt;
 use crate::sandbox::{CommandOutput, Sandbox, prompt_argv};
 use crate::workspace::Workspace;
@@ -65,6 +66,7 @@ pub async fn run_attempts(
     cfg: &Config,
     sandbox: &Sandbox,
     token: &str,
+    api_key: Option<&str>,
     prior_attempts: u32,
 ) -> AgentResult {
     let max_attempts = cfg.agent.max_attempts;
@@ -91,6 +93,7 @@ pub async fn run_attempts(
             cfg,
             sandbox,
             token,
+            api_key,
             instructions.as_deref(),
             attempt,
             previous_feedback.as_deref(),
@@ -134,29 +137,46 @@ async fn run_one_attempt(
     cfg: &Config,
     sandbox: &Sandbox,
     token: &str,
+    api_key: Option<&str>,
     instructions: Option<&str>,
     attempt: u32,
     previous_feedback: Option<&str>,
     timeout: Duration,
 ) -> AttemptOutcome {
     let prompt = build_prompt(pr, instructions, attempt, previous_feedback);
-    let (argv, stdin) = prompt_argv(&cfg.agent.command, &prompt);
 
-    match sandbox
-        .run(workspace.path(), &argv, stdin.as_deref(), timeout)
-        .await
-    {
-        Err(err) => return AttemptOutcome::Retry(format!("agent failed to run: {err:#}")),
-        Ok(out) if out.timed_out => {
-            return AttemptOutcome::Retry(with_output_tail("agent timed out", &out));
+    match cfg.agent.mode {
+        AgentMode::Host => {
+            let Some(api_key) = api_key else {
+                return AttemptOutcome::Retry("host agent API key not configured".to_string());
+            };
+            if let Err(err) =
+                host_agent::run_attempt(workspace.path(), cfg, sandbox, api_key, &prompt, timeout)
+                    .await
+            {
+                return AttemptOutcome::Retry(format!("host agent failed: {err:#}"));
+            }
         }
-        Ok(out) if !out.success => {
-            return AttemptOutcome::Retry(with_output_tail(
-                &format!("agent exited with code {:?}", out.exit_code),
-                &out,
-            ));
+        AgentMode::External => {
+            let (argv, stdin) = prompt_argv(&cfg.agent.command, &prompt);
+
+            match sandbox
+                .run(workspace.path(), &argv, stdin.as_deref(), timeout)
+                .await
+            {
+                Err(err) => return AttemptOutcome::Retry(format!("agent failed to run: {err:#}")),
+                Ok(out) if out.timed_out => {
+                    return AttemptOutcome::Retry(with_output_tail("agent timed out", &out));
+                }
+                Ok(out) if !out.success => {
+                    return AttemptOutcome::Retry(with_output_tail(
+                        &format!("agent exited with code {:?}", out.exit_code),
+                        &out,
+                    ));
+                }
+                Ok(_) => {}
+            }
         }
-        Ok(_) => {}
     }
 
     let new_head = match workspace.new_head().await {
@@ -430,7 +450,7 @@ mod tests {
         );
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
         assert_ne!(local_head, fx.head_oid);
@@ -462,7 +482,7 @@ mod tests {
         );
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
         assert_eq!(
@@ -486,7 +506,7 @@ mod tests {
         let cfg = config_with(&["sh", "-c", "true"], 2);
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         assert_eq!(result.attempts_used, 2);
         assert_eq!(result.attempts_this_run, 2);
@@ -517,7 +537,7 @@ mod tests {
         cfg.agent.verify_command = strings(&["sh", "-c", "echo broken >&2; exit 7"]);
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         assert_eq!(result.attempts_used, 1);
         assert_eq!(result.attempts_this_run, 1);
@@ -550,7 +570,7 @@ mod tests {
         cfg.agent.verify_command = strings(&["sh", "-c", "grep -q change file.txt"]);
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         assert!(matches!(result.outcome, AgentOutcome::Succeeded { .. }));
         assert_eq!(result.attempts_used, 1);
@@ -573,7 +593,7 @@ mod tests {
         let sandbox = custom_sandbox();
         std::fs::remove_dir_all(&fx.bare).unwrap();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         assert_eq!(result.attempts_used, 1);
         assert_eq!(result.attempts_this_run, 1);
@@ -601,7 +621,7 @@ mod tests {
         );
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 2).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 2).await;
 
         assert_eq!(
             result,
@@ -633,7 +653,7 @@ mod tests {
         );
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 1).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 1).await;
 
         let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
         assert_eq!(
@@ -674,7 +694,7 @@ mod tests {
         ]);
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         let local_head = git_ok(ws.path(), &["rev-parse", "HEAD"]);
         assert_eq!(
@@ -703,7 +723,7 @@ mod tests {
         cfg.agent.timeout_secs = 1;
         let sandbox = custom_sandbox();
 
-        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", 0).await;
+        let result = run_attempts(&ws, &fx.pr(), &cfg, &sandbox, "", None, 0).await;
 
         assert_eq!(result.attempts_used, 1);
         match result.outcome {

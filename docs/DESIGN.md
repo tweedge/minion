@@ -1,6 +1,6 @@
 # minion-maintainer design
 
-minion-maintainer is a small, Linux-only helper that watches open pull requests on GitHub repositories owned by configured accounts. It never talks to a model itself. It does deterministic work: it lists open pull requests from trusted authors, optionally merges ones that are completely green and low-risk, and otherwise prepares a throwaway clone and runs a user-supplied coding agent inside a sandbox so the agent can fix the failing pull request in an environment matching the repository's toolchain. It confirms the agent actually produced a verified commit, restarts the agent when an attempt is not acceptable, and removes all temporary artifacts when the job is finished.
+minion-maintainer is a small, Linux-only helper that watches open pull requests on GitHub repositories owned by configured accounts. It does deterministic work: it lists open pull requests from trusted authors, optionally merges ones that are completely green and low-risk, and otherwise prepares a throwaway clone and runs a coding agent inside a sandbox so the agent can fix the failing pull request in an environment matching the repository's toolchain. The agent is either a user-supplied CLI (`agent.mode = "external"`, the default) or minion's built-in host agent (`agent.mode = "host"`), where minion talks to an OpenRouter-compatible model API itself (the API key stays on the host and never enters the sandbox) and executes the model's `bash` tool calls in the sandbox; the loop is modelled on [FreeHand](https://github.com/microsoft/FreeHand). It confirms the agent actually produced a verified commit, restarts the agent when an attempt is not acceptable, and removes all temporary artifacts when the job is finished.
 
 Only one agent job runs at a time, so each repository has at most one pull request in flight.
 
@@ -8,8 +8,9 @@ Only one agent job runs at a time, so each repository has at most one pull reque
 
 - Package and binary name: `minion-maintainer`, version `0.1.0`, edition 2024, `rust-version = "1.85"`.
 - `[lints.rust] unsafe_code = "forbid"`.
-- Dependencies, and nothing else: `anyhow = "1"`, `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }`, `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }`, `toml = "1"`.
-- TLS: before any HTTP client is built, install the ring crypto provider once with `#[allow(deprecated)] rustls::crypto::ring::default_provider().install_default()`. `reqwest` needs a process-wide provider because of the `rustls-no-provider` feature.
+- Dependencies, and nothing else: `anyhow = "1"`, `openrouter-rs = "0.31"`, `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }`, `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }`, `toml = "1"`.
+- TLS: before any HTTP client is built, install the ring crypto provider once with `#[allow(deprecated)] rustls::crypto::ring::default_provider().install_default()`. `reqwest` needs a process-wide provider because of the `rustls-no-provider` feature. `openrouter-rs` enables reqwest's `rustls` feature (aws-lc-rs), so the build also compiles `aws-lc-sys` alongside `ring` (both use cc-rs by default; no cmake needed); both providers end up in the binary, and ring is the installed default.
+- `openrouter-rs 0.31.0` declares `rust-version = "1.93"`; the manifest keeps `rust-version = "1.85"`, which is not enforced against dependencies by Cargo, and the toolchain is stable (`rust-toolchain.toml`).
 - Code style: plain functions and data, no traits unless a real cut point emerges, no `unsafe`. Formatting must pass `cargo fmt --all --check`, lints `cargo clippy --all-targets -- -D warnings`, tests `cargo test --all-targets`.
 
 ## CLI
@@ -53,14 +54,20 @@ merge_method = "squash"           # merge | squash | rebase
 
 [agent]
 enabled = false
+mode = "external"                 # external | host
 trigger = "ci_failed"             # ci_failed | all
-command = ["opencode", "run", "--auto", "{prompt}"]
-env = ["ANTHROPIC_API_KEY"]       # host environment variables forwarded into the container
+command = ["opencode", "run", "--auto", "{prompt}"] # external mode only
+env = ["ANTHROPIC_API_KEY"]       # host environment variables forwarded into the container (unused in host mode)
 # instructions = "..."            # inline extra instructions for the agent
 # instructions_file = "agent.md"  # file with extra instructions; not together with instructions
 max_attempts = 2
 timeout_secs = 1800
 verify_command = []               # argv run in the sandbox after the agent exits; empty skips it
+# model = "anthropic/claude-sonnet-4" # required when enabled in host mode
+# api_key_env = "OPENROUTER_API_KEY"  # host env var holding the model API key
+# api_url = "https://openrouter.ai/api/v1"
+# max_turns = 60
+# bash_timeout_secs = 120
 
 [sandbox]
 backend = "host"                  # host | container | custom
@@ -70,9 +77,9 @@ backend = "host"                  # host | container | custom
 # command = []                    # required for custom: wrapper argv prepended to every command
 ```
 
-Defaults: `poll_interval_secs = 300`, `token_env = "GITHUB_TOKEN"`, `api_url = "https://api.github.com"`, `git_base_url = "https://github.com"`, `auto_merge.enabled = false`, `auto_merge.require_all_checks = true`, `auto_merge.max_changed_files = 0`, `auto_merge.merge_method = "squash"`, `agent.enabled = false`, `agent.trigger = "ci_failed"`, `agent.command = ["opencode", "run", "--auto", "{prompt}"]`, `agent.max_attempts = 2`, `agent.timeout_secs = 1800`, `sandbox.backend = "host"`.
+Defaults: `poll_interval_secs = 300`, `token_env = "GITHUB_TOKEN"`, `api_url = "https://api.github.com"`, `git_base_url = "https://github.com"`, `auto_merge.enabled = false`, `auto_merge.require_all_checks = true`, `auto_merge.max_changed_files = 0`, `auto_merge.merge_method = "squash"`, `agent.enabled = false`, `agent.mode = "external"`, `agent.trigger = "ci_failed"`, `agent.command = ["opencode", "run", "--auto", "{prompt}"]`, `agent.max_attempts = 2`, `agent.timeout_secs = 1800`, `agent.model = None`, `agent.api_key_env = "OPENROUTER_API_KEY"`, `agent.api_url = "https://openrouter.ai/api/v1"`, `agent.max_turns = 60`, `agent.bash_timeout_secs = 120`, `sandbox.backend = "host"`.
 
-Validation errors: at least one of `owners` or `repositories`; repository entries are `owner/name`; `auto_merge.merge_method` is one of merge/squash/rebase; `agent.command` non-empty when agent is enabled; `instructions` and `instructions_file` not both set; `instructions_file` must exist when set; `max_attempts >= 1`; `timeout_secs >= 1`; `poll_interval_secs >= 1`; container backend requires `image`; custom backend requires non-empty `command`; unknown fields are rejected.
+Validation errors: at least one of `owners` or `repositories`; repository entries are `owner/name`; `auto_merge.merge_method` is one of merge/squash/rebase; `agent.command` non-empty when agent is enabled in external mode; `agent.model` non-blank when agent is enabled in host mode (in host mode `command` is not required, and `env` is still accepted though unused); `agent.api_key_env` and `agent.api_url` non-blank; `instructions` and `instructions_file` not both set; `instructions_file` must exist when set; `max_attempts >= 1`; `timeout_secs >= 1`; `max_turns >= 1`; `bash_timeout_secs >= 1`; `poll_interval_secs >= 1`; container backend requires `image`; custom backend requires non-empty `command`; unknown fields are rejected.
 
 `Config::load(path: &Path) -> anyhow::Result<Config>` reads and validates. `Config` keeps the directory of the config file in a non-serde field `config_dir: PathBuf` so resolved paths are available, and provides `resolved_state_dir(&self) -> PathBuf`.
 
@@ -206,10 +213,24 @@ pub enum AgentOutcome { Succeeded { new_head: String }, Failed { last_error: Str
 pub struct AgentResult { pub outcome: AgentOutcome, pub attempts_used: u32, pub attempts_this_run: u32 }
 ```
 
-- `async fn run_attempts(workspace: &Workspace, pr: &PullRequest, cfg: &Config, sandbox: &Sandbox, token: &str, prior_attempts: u32) -> AgentResult`.
-- Loop `attempt` from `prior_attempts + 1` to `cfg.agent.max_attempts` inclusive. Each attempt: build the prompt with `prompt::build_prompt(pr, instructions, attempt, previous_feedback)`; turn `cfg.agent.command` into argv/stdin with `prompt_argv`; run it in the sandbox with `cfg.agent.timeout_secs`. The attempt is acceptable only when: the agent exited successfully; `workspace.new_head()` returns `Some(sha)`; and, when `verify_command` is non-empty, verify passes in the sandbox with the same timeout. If acceptable, `workspace.push(token)`; a successful push returns `Succeeded { new_head }` with `attempts_used = attempt`. A failed push ends the loop immediately as `Failed` (do not retry a rejected push).
+- `async fn run_attempts(workspace: &Workspace, pr: &PullRequest, cfg: &Config, sandbox: &Sandbox, token: &str, api_key: Option<&str>, prior_attempts: u32) -> AgentResult`.
+- Loop `attempt` from `prior_attempts + 1` to `cfg.agent.max_attempts` inclusive. Each attempt: build the prompt with `prompt::build_prompt(pr, instructions, attempt, previous_feedback)`. In external mode turn `cfg.agent.command` into argv/stdin with `prompt_argv` and run it in the sandbox with `cfg.agent.timeout_secs`. In host mode require `api_key` (missing is the retryable feedback "host agent API key not configured") and call `host_agent::run_attempt(workspace.path(), cfg, sandbox, api_key, &prompt, timeout)`; its errors become the retryable feedback "host agent failed: ...". The attempt is acceptable only when: the agent finished successfully (external: exit 0 and not timed out; host: the loop returned without error); `workspace.new_head()` returns `Some(sha)`; and, when `verify_command` is non-empty, verify passes in the sandbox with the same timeout. If acceptable, `workspace.push(token)`; a successful push returns `Succeeded { new_head }` with `attempts_used = attempt`. A failed push ends the loop immediately as `Failed` (do not retry a rejected push).
 - Any other failure builds a short feedback string for the next attempt (what failed: exit code, timeout, no new commit, verify failure, plus a tail of the last ~2000 chars of stderr/stdout of the failing command), and continues. When attempts run out return `Failed { last_error }` with `attempts_used = cfg.agent.max_attempts` (or `prior_attempts` when the loop body never ran). `attempts_this_run` counts invocations in this call.
 - Extra instructions: `cfg.agent.instructions`, else contents of `instructions_file`, else none.
+
+## Host agent (`host_agent.rs`)
+
+`host_agent::run_attempt(workdir: &Path, cfg: &Config, sandbox: &Sandbox, api_key: &str, task_prompt: &str, timeout: Duration) -> anyhow::Result<String>` runs one attempt of the built-in loop and returns the model's final reply text. It is used only when `agent.mode == AgentMode::Host`.
+
+- Client: `OpenRouterClient::builder().api_key(api_key).base_url(cfg.agent.api_url.trim_end_matches('/')).x_title("minion-maintainer").http_client(reqwest::Client with a 10s connect timeout).build()`. Requests go to `<api_url>/chat/completions` with `Authorization: Bearer <api_key>`. The ring rustls provider is installed first with the same helper pattern as `github.rs` (installing twice is a no-op).
+- Conversation: starts with `Message::new(Role::System, SYSTEM_PROMPT)` and `Message::new(Role::User, task_prompt)` where `task_prompt` is `prompt::build_prompt(...)`. `SYSTEM_PROMPT` is a concise runtime description (~170 words, modelled on FreeHand's `prompt.md`): a minimal loop, one `bash` tool, commands run as `bash -lc` in the repository root (the working directory; host paths are never named), output truncated in the middle at 40,000 characters, a `[harness]` status line after each turn, make the smallest fix, commit on the current branch, leave the working tree clean, do not push, and reply without calling a tool to finish.
+- Tool: one function tool `bash` with schema `{type: object, properties: {command: {type: string}, timeout_s: {type: integer}}, required: ["command"], additionalProperties: false}`. Each turn builds `ChatCompletionRequest::builder().model(model).messages(messages.clone()).tools(vec![bash]).tool_choice_auto().parallel_tool_calls(false).build()` and sends it non-streaming with `client.chat().create(&request)`.
+- Retries: a model request is wrapped in `tokio::time::timeout(remaining, ...)` against the attempt deadline `Instant::now() + timeout`. HTTP 408/429/5xx (`ApiErrorContext::is_retryable`) and `HttpRequestErrorKind::Timeout`/`Connect` are retried up to 3 total attempts with 1s then 2s backoff (a server `Retry-After` is honored up to 10s, and every sleep is clamped to the remaining time); anything else fails the attempt immediately with `model request failed: <err>`.
+- Response handling: `choices.first()` must exist and have a non-streaming `message`; a choice `error` fails the attempt. `finish_reason` `length` fails with "model response was truncated (finish_reason=length)", `content_filter` and `error` fail with their own messages; other reasons are accepted. When the choice has no tool calls (including `stop`), the assistant message is appended via `Message::try_from(message)` and the trimmed content is returned (empty content is allowed; the engine's new-commit check decides). When there are tool calls, the assistant message is appended via `Message::try_from` (preserving reasoning fields for tool-call continuity), each tool call runs in order, and its result is appended with `Message::tool_response_named(id, name, result)`.
+- Tool call execution: unknown tool names return "unknown tool <name>". `bash` arguments are parsed from `arguments_json()`: invalid JSON, non-object, missing/non-string `command`, or non-integer `timeout_s` return explanatory text (`bash: ...; nothing was run`) as the tool result instead of failing. `timeout_s` is optional (default `cfg.agent.bash_timeout_secs`), clamped to 1..=86400, then clamped to the remaining attempt time; no remaining time fails the attempt. The command runs as `sandbox.run(workdir, ["bash", "-lc", command], None, timeout)`. Result text is `$ <command>\n<combined stdout then stderr>` (trailing newlines trimmed) truncated in the middle to `MAX_TOOL_OUTPUT_CHARS = 40_000` characters with the marker `\n…[N chars truncated]…\n`, followed by `[exit <code>, <secs>s]`, `[exit unknown, <secs>s]` when signalled, or `[killed after <timeout>s timeout]` when the sandbox timed out; a sandbox `Err` becomes `bash: <error>` as the tool result.
+- After the tool results of a turn, a `Message::new(Role::User, "[harness] turn N | input P (cached C) output O tokens")` status line is appended (plus ` | $<cost>` when `usage.cost` is present; "usage unavailable" when there is no usage). Progress lines go to stderr: `host-agent: turn N: bash <preview>` (command whitespace flattened and truncated to 80 chars) and the exit/timeout tail; full tool output and API keys are never logged.
+- Loop budget: up to `cfg.agent.max_turns` model turns; exhausting it returns "model reached max_turns (N) without finishing". The attempt deadline applies before every model request and every tool call; expiry returns "host agent timed out after Ns". Every error is returned to `agent.rs` as retryable attempt feedback.
+- No streaming, transcript editing, or cost cap in this phase.
 
 ## Prompt (`prompt.rs`)
 
@@ -218,11 +239,11 @@ pub struct AgentResult { pub outcome: AgentOutcome, pub attempts_used: u32, pub 
 ## Engine (`engine.rs`)
 
 ```rust
-pub struct Engine { /* cfg, gh, state, sandbox, token, dry_run */ }
+pub struct Engine { /* cfg, gh, state, sandbox, token, model_api_key, dry_run */ }
 pub struct RunSummary { pub repos: usize, pub prs: usize, pub merged: usize, pub agent_succeeded: usize, pub escalated: usize, pub skipped: usize, pub errors: usize }
 ```
 
-- `Engine::new(cfg: Config, gh: Github, state: StateStore, sandbox: Sandbox, token: String, dry_run: bool) -> Engine`.
+- `Engine::new(cfg: Config, gh: Github, state: StateStore, sandbox: Sandbox, token: String, model_api_key: Option<String>, dry_run: bool) -> Engine`. `model_api_key` is the host agent's model API key when `agent.enabled && agent.mode == AgentMode::Host`, otherwise `None`; it is passed to `agent::run_attempts` and never to the sandbox.
 - `async fn run_once(&mut self) -> anyhow::Result<RunSummary>`:
   1. Unless dry-run, `sweep_work_dir(&state.work_dir())`.
   2. `resolve_repositories`; on error return `Err` (the outer loop logs it).
@@ -237,7 +258,7 @@ pub struct RunSummary { pub repos: usize, pub prs: usize, pub merged: usize, pub
 
 ## Application shell (`main.rs`)
 
-Parse arguments, load config, read token from env, create state store, build sandbox (env allowlist from `cfg.agent.env`), build `Github`, build `Engine`, then either run one pass (`--once`) or loop. On a pass error log to stderr and keep going. Ctrl-C ends the loop cleanly (exit 0).
+Parse arguments, load config, read token from env, read the model API key from the variable named by `agent.api_key_env` when `agent.enabled && agent.mode == AgentMode::Host` (missing or blank is exit 2 naming the variable), create state store, build sandbox (env allowlist from `cfg.agent.env`, always excluding the GitHub token variable and, in host mode, the model API key variable), build `Github`, build `Engine`, then either run one pass (`--once`) or loop. On a pass error log to stderr and keep going. Ctrl-C ends the loop cleanly (exit 0).
 
 ## Non-goals
 
@@ -246,3 +267,4 @@ Parse arguments, load config, read token from env, create state store, build san
 - No approval reviews, no branch-protection bypass, no force pushes.
 - No queue or daemon manager; one process per state directory.
 - No Windows or macOS host support; the host is Linux. The agent itself can run in any Linux container image, or through the custom sandbox wrapper for other runtimes such as a virtual machine.
+- No host-agent streaming, model-editable transcript, cost cap, or persistent container sessions in this phase; the host agent is a single non-streaming bash-tool loop using `openrouter-rs`.

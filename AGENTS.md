@@ -7,12 +7,7 @@ that actually enforces it.
 
 ## What this repository is
 
-minion is a small, Linux-only pull request helper. It lists open pull requests
-from trusted authors on configured GitHub repositories, optionally merges
-completely green low-risk ones, and otherwise runs a user-supplied coding agent
-inside a sandbox against a throwaway clone so the agent can fix the failing
-pull request. It never calls a model itself and never starts an agent when
-there is nothing to do.
+minion is a small, Linux-only pull request helper. It lists open pull requests from trusted authors on configured GitHub repositories, optionally merges completely green low-risk ones, and otherwise runs a coding agent inside a sandbox against a throwaway clone so the agent can fix the failing pull request. The agent is a user-supplied CLI (`agent.mode = "external"`, the default) or minion's built-in host loop (`agent.mode = "host"`), where minion calls an OpenRouter-compatible model with its API key kept on the host and executes the model's `bash` tool calls in the sandbox (`src/host_agent.rs`). It never starts an agent when there is nothing to do.
 
 ## Rules
 
@@ -35,11 +30,7 @@ there is nothing to do.
 - **goodbar audits this repository.** `.github/workflows/goodbar.yml` runs the
   audit on every pull request and fails below grade B; `goodbar verify` fails
   when the committed `goodbar.audit.json` drifts.
-- **The container sandbox never gets the GitHub token.** The host clones and
-  pushes; the container backend only sees the environment variable names
-  listed in `agent.env`, with the token variable filtered out. The `host` and
-  `custom` backends inherit the host environment, so use them only with an
-  agent you trust.
+- **The container sandbox never gets the GitHub token or the host agent's model API key.** The host clones and pushes; the container backend only sees the environment variable names listed in `agent.env`, with the token variable and, in host mode, `agent.api_key_env` filtered out. The `host` and `custom` backends inherit the host environment, so use them only with an agent you trust.
 
 ## After changing the repository layout or gates
 
