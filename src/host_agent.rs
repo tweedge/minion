@@ -5,6 +5,7 @@
 //! `<workdir>/.git/minion/transcript.json`; edits the model makes to that file
 //! are adopted before the next model call.
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,9 @@ pub const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
 pub const TRANSCRIPT_RELATIVE_PATH: &str = ".git/minion/transcript.json";
 
 const TRANSCRIPT_TMP_FILE: &str = "transcript.json.tmp";
+/// Largest transcript file loaded from disk; a larger edit is refused instead
+/// of being read into memory.
+const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BASH_TIMEOUT_SECS: i64 = 86_400;
 const MAX_API_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -510,6 +514,10 @@ fn status_line(turn: u32, totals: &RunTotals, elapsed: Duration) -> String {
 /// model edited it (for example through `bash`), the parsed transcript
 /// replaces the in-memory items, and if the API then rejects the edited
 /// transcript, the last accepted snapshot is restored.
+///
+/// The sandboxed model controls `.git/minion`, so every read and write
+/// refuses symlinks and other non-regular files: the transcript must never
+/// become a way to read or overwrite host files outside the workspace.
 struct Transcript {
     path: PathBuf,
     items: Vec<Message>,
@@ -517,16 +525,17 @@ struct Transcript {
     last_written: Vec<u8>,
     /// Item count matching the file on disk, for reporting edit sizes.
     saved_len: usize,
-    /// The last transcript the API accepted (updated at the end of each turn
-    /// with no edit pending, and at initialization).
+    /// The last transcript the API accepted: the items of the last successful
+    /// model request, refreshed at the end of each clean turn (and at
+    /// initialization).
     last_accepted: Vec<Message>,
     /// Whether an adopted edit has not yet been accepted or rejected by the API.
     edited_pending: bool,
-    /// Items of the current turn that must follow the restored snapshot when a
-    /// pending edit is rejected.
-    edit_tail: Vec<Message>,
-    /// Item count at the start of the current turn.
-    step_len: usize,
+    /// Messages appended since the last accepted snapshot: the current turn's
+    /// assistant messages and tool results (not harness notes). They follow an
+    /// adopted edit and are re-appended after the restored snapshot when the
+    /// API rejects an edited transcript.
+    turn_items: Vec<Message>,
 }
 
 impl Transcript {
@@ -538,8 +547,7 @@ impl Transcript {
             last_written: Vec::new(),
             last_accepted: Vec::new(),
             edited_pending: false,
-            edit_tail: Vec::new(),
-            step_len: 0,
+            turn_items: Vec::new(),
         }
     }
 
@@ -560,23 +568,26 @@ impl Transcript {
         messages
     }
 
-    /// Starts a model turn: remembers where the current turn's items begin and
-    /// adopts an edit made since the last write (between turns).
+    /// Starts a model turn: adopts an edit made since the last write (between
+    /// turns) and writes the transcript the model call will send.
     fn begin_turn(&mut self) -> Result<()> {
-        self.step_len = self.items.len();
         self.reload_if_edited()?;
         self.save()
     }
 
-    /// Marks the transcript as accepted by the API, clearing any pending edit.
+    /// Marks the transcript as accepted by the API: the request just succeeded
+    /// with the current items, so they become the snapshot a rejected edit
+    /// reverts to, and the current turn's items start empty.
     fn mark_accepted(&mut self) {
+        self.last_accepted = self.items.clone();
+        self.turn_items.clear();
         self.edited_pending = false;
-        self.edit_tail.clear();
     }
 
     /// Appends the assistant message of the current response and persists it.
     fn append_assistant(&mut self, message: Message) -> Result<()> {
-        self.items.push(message);
+        self.items.push(message.clone());
+        self.turn_items.push(message);
         self.save()
     }
 
@@ -584,9 +595,7 @@ impl Transcript {
     /// persists the result.
     fn append_tool_result(&mut self, message: Message) -> Result<()> {
         self.items.push(message.clone());
-        if self.edited_pending {
-            self.edit_tail.push(message);
-        }
+        self.turn_items.push(message);
         self.reload_if_edited()?;
         self.save()
     }
@@ -598,6 +607,7 @@ impl Transcript {
         self.save()?;
         if !self.edited_pending {
             self.last_accepted = self.items.clone();
+            self.turn_items.clear();
         }
         Ok(())
     }
@@ -606,7 +616,7 @@ impl Transcript {
     /// appends a note explaining the rejection, and persists it.
     fn restore_last_accepted(&mut self, reason: &str) -> Result<()> {
         let mut items = self.last_accepted.clone();
-        items.extend(self.edit_tail.iter().cloned());
+        items.extend(self.turn_items.iter().cloned());
         items.push(Message::new(
             Role::User,
             format!(
@@ -615,21 +625,20 @@ impl Transcript {
         ));
         self.items = items;
         self.edited_pending = false;
-        self.edit_tail.clear();
-        self.step_len = self.items.len();
+        self.turn_items.clear();
         self.save()
     }
 
     /// Re-reads the transcript file and adopts it when its bytes differ from
-    /// what this process last wrote. An unparseable edit keeps the previous
-    /// transcript and appends a note explaining the failure.
+    /// what this process last wrote. An edit that cannot be read or parsed
+    /// keeps the previous transcript and appends a note explaining why.
     fn reload_if_edited(&mut self) -> Result<()> {
-        let raw = match std::fs::read(&self.path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to read transcript {}", self.path.display()));
+        let raw = match read_transcript_file(&self.path)? {
+            TranscriptFile::Raw(raw) => raw,
+            TranscriptFile::Missing => return Ok(()),
+            TranscriptFile::Unreadable(reason) => {
+                self.note_unreadable_edit(&reason);
+                return Ok(());
             }
         };
         if raw == self.last_written {
@@ -639,17 +648,14 @@ impl Transcript {
             Ok(items) => {
                 let before = self.saved_len;
                 let count = items.len();
-                let tail: Vec<Message> = self.items.iter().skip(self.step_len).cloned().collect();
-                if !self.edited_pending {
-                    self.edit_tail = tail.clone();
-                }
                 // Keep the current turn's items after the edited ones unless the
                 // edit already contains them, so the model's own turn is not lost.
                 let mut kept = items.clone();
                 kept.extend(
-                    tail.into_iter().filter(|item| {
-                        !items.iter().any(|existing| messages_equal(existing, item))
-                    }),
+                    self.turn_items
+                        .iter()
+                        .filter(|item| !items.iter().any(|existing| messages_equal(existing, item)))
+                        .cloned(),
                 );
                 kept.push(Message::new(
                     Role::User,
@@ -665,40 +671,149 @@ impl Transcript {
                 Ok(())
             }
             Err(error) => {
-                self.items.push(Message::new(
-                    Role::User,
-                    format!(
-                        "[harness] transcript.json was edited but could not be loaded ({error}); the previous transcript is used."
-                    ),
-                ));
-                self.last_written = raw;
-                eprintln!("host-agent: transcript.json edit could not be loaded: {error}");
+                self.note_unreadable_edit(&error);
                 Ok(())
             }
         }
     }
 
+    /// Appends the "could not be loaded" note while keeping the previous
+    /// transcript. The next `save` restores a regular transcript file.
+    fn note_unreadable_edit(&mut self, reason: &str) {
+        self.items.push(Message::new(
+            Role::User,
+            format!(
+                "[harness] transcript.json was edited but could not be loaded ({reason}); the previous transcript is used."
+            ),
+        ));
+        eprintln!("host-agent: transcript.json edit could not be loaded: {reason}");
+    }
+
     /// Serializes the items as a pretty-printed JSON array and writes it
     /// atomically (temp file then rename), so a concurrent read through bash
-    /// never sees a partial file.
+    /// never sees a partial file. Directories and the temp file are checked so
+    /// a symlink planted by the model is refused rather than followed.
     fn save(&mut self) -> Result<()> {
         let dir = self
             .path
             .parent()
             .context("transcript path has no parent directory")?;
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create transcript directory {}", dir.display()))?;
+        let git_dir = dir
+            .parent()
+            .context("transcript directory has no parent directory")?;
+        ensure_real_directory(git_dir)?;
+        ensure_real_directory(dir)?;
         let raw =
             serde_json::to_vec_pretty(&self.items).context("failed to serialize the transcript")?;
         let tmp = dir.join(TRANSCRIPT_TMP_FILE);
-        std::fs::write(&tmp, &raw)
+        // Clear a leftover temp file (or a symlink the model planted there);
+        // removing a symlink removes the link itself, never its target.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to clear transcript temp file {}", tmp.display())
+                });
+            }
+        }
+        // `create_new` refuses an existing path, including a symlink, so the
+        // write cannot be redirected to a host file.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create transcript temp file {}", tmp.display()))?;
+        file.write_all(&raw)
             .with_context(|| format!("failed to write transcript {}", tmp.display()))?;
+        drop(file);
+        // `rename` replaces the destination entry (even a symlink) without
+        // following it, inside the real directory checked above.
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("failed to replace transcript {}", self.path.display()))?;
         self.last_written = raw;
         self.saved_len = self.items.len();
         Ok(())
     }
+}
+
+/// Creates `path` when missing; refuses a symlink or non-directory so the
+/// transcript never follows a model-planted link out of the workspace.
+fn ensure_real_directory(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "transcript directory {} is not a real directory; refusing to follow it",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path)
+            .with_context(|| format!("failed to create transcript directory {}", path.display())),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to inspect transcript directory {}", path.display())),
+    }
+}
+
+enum TranscriptFile {
+    Missing,
+    /// The path exists but cannot be used as a transcript file (symlink, FIFO,
+    /// directory, device, oversized file, or a file swapped while reading).
+    Unreadable(String),
+    Raw(Vec<u8>),
+}
+
+/// Reads the transcript file without following symlinks and without reading
+/// non-regular or oversized files.
+fn read_transcript_file(path: &Path) -> Result<TranscriptFile> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TranscriptFile::Missing);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect transcript {}", path.display()));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(TranscriptFile::Unreadable("not a regular file".to_string()));
+    }
+    if metadata.len() > MAX_TRANSCRIPT_BYTES as u64 {
+        return Ok(TranscriptFile::Unreadable(format!(
+            "file is too large ({} bytes)",
+            metadata.len()
+        )));
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TranscriptFile::Missing);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to open transcript {}", path.display()));
+        }
+    };
+    let opened = file
+        .metadata()
+        .with_context(|| format!("failed to inspect transcript {}", path.display()))?;
+    if !same_file(&metadata, &opened) {
+        return Ok(TranscriptFile::Unreadable(
+            "file changed while it was being read".to_string(),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .with_context(|| format!("failed to read transcript {}", path.display()))?;
+    Ok(TranscriptFile::Raw(raw))
+}
+
+/// Whether the opened file is the same regular file as the one inspected on
+/// disk before opening it (guards against a symlink swapped in between).
+fn same_file(inspected: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    inspected.dev() == opened.dev()
+        && inspected.ino() == opened.ino()
+        && opened.file_type().is_file()
 }
 
 /// Parses an edited transcript file: a JSON array of chat messages with no
@@ -2094,7 +2209,53 @@ mod tests {
         // The restored snapshot on rejection is the initial task plus this
         // turn's assistant and tool items, not the edited items.
         assert_eq!(transcript.last_accepted.len(), 1);
-        assert_eq!(transcript.edit_tail.len(), 2);
+        assert_eq!(transcript.turn_items.len(), 2);
+    }
+
+    #[test]
+    fn second_mid_turn_edit_keeps_current_turn_items_and_clears_after_accept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut transcript = Transcript::new(tmp.path(), vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        transcript.begin_turn().unwrap();
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "first call"))
+            .unwrap();
+        // First edit shrinks the transcript to one item.
+        write_transcript(tmp.path(), &[Message::new(Role::User, "edit one")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-1", "bash", "out one"))
+            .unwrap();
+        transcript
+            .append_assistant(Message::new(Role::Assistant, "second call"))
+            .unwrap();
+        // Second edit in the same turn: the turn's items from both calls must
+        // still follow the edited items.
+        write_transcript(tmp.path(), &[Message::new(Role::User, "edit two")]);
+        transcript
+            .append_tool_result(Message::tool_response_named("call-2", "bash", "out two"))
+            .unwrap();
+
+        let texts = message_texts(&transcript.items);
+        assert_eq!(
+            texts,
+            vec![
+                "edit two",
+                "first call",
+                "out one",
+                "second call",
+                "out two",
+                "[harness] loaded your edited transcript.json (5 -> 1 items).",
+            ]
+        );
+        assert_eq!(transcript.turn_items.len(), 4);
+
+        // Once the API accepts the edited transcript, those items become the
+        // snapshot: a later rejected edit restores them, not the original task.
+        transcript.mark_accepted();
+        assert!(!transcript.edited_pending);
+        assert!(transcript.turn_items.is_empty());
+        assert_eq!(message_texts(&transcript.last_accepted), texts);
     }
 
     #[test]
@@ -2116,7 +2277,7 @@ mod tests {
             .unwrap();
 
         assert!(!transcript.edited_pending);
-        assert!(transcript.edit_tail.is_empty());
+        assert!(transcript.turn_items.is_empty());
         let texts = message_texts(&transcript.items);
         assert_eq!(texts.len(), 4);
         assert_eq!(texts[0], "task");
@@ -2127,6 +2288,73 @@ mod tests {
             "[harness] your edited transcript was rejected by the API (HTTP 400: no tool response); the previous transcript was restored."
         );
         assert_eq!(message_texts(&read_transcript(tmp.path())), texts);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_are_refused_instead_of_followed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let outside = workdir.join("outside.json");
+        std::fs::write(&outside, "host file that must not change").unwrap();
+
+        // A symlinked transcript is not read: the previous transcript is kept.
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        transcript.initialize().unwrap();
+        std::fs::remove_file(workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        symlink(&outside, workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        transcript.begin_turn().unwrap();
+        assert!(!transcript.edited_pending);
+        let texts = message_texts(&transcript.items);
+        assert_eq!(texts[0], "task");
+        assert!(
+            texts[1].contains("could not be loaded (not a regular file)"),
+            "{texts:?}"
+        );
+        // Saving replaces the symlink with a regular file and never touches the
+        // symlink's target.
+        let metadata = std::fs::symlink_metadata(workdir.join(TRANSCRIPT_RELATIVE_PATH)).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "host file that must not change"
+        );
+
+        // A symlinked temp file is not written through either.
+        symlink(&outside, workdir.join(".git/minion/transcript.json.tmp")).unwrap();
+        transcript.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "host file that must not change"
+        );
+        assert!(
+            !std::fs::symlink_metadata(workdir.join(".git/minion/transcript.json.tmp")).is_ok(),
+            "the temp file was renamed over the transcript"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_minion_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path();
+        let elsewhere = workdir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::create_dir_all(workdir.join(".git")).unwrap();
+        symlink(&elsewhere, workdir.join(".git/minion")).unwrap();
+
+        let mut transcript = Transcript::new(workdir, vec![Message::new(Role::User, "task")]);
+        let error = transcript.initialize().unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("not a real directory"), "{text}");
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing may be written through the symlinked directory"
+        );
     }
 
     fn transcript_edit_command(command: &str) -> Value {
@@ -2309,6 +2537,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_accepted_edit_becomes_the_snapshot_for_a_later_rejection() {
+        let edit_one =
+            r#"printf '%s' '[{"role":"user","content":"edit one"}]' > .git/minion/transcript.json"#;
+        let edit_two =
+            r#"printf '%s' '[{"role":"user","content":"edit two"}]' > .git/minion/transcript.json"#;
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(edit_one)),
+            MockReply::ok(tool_call_reply(
+                "call-2",
+                "bash",
+                &json!({"command": edit_two}).to_string(),
+            )),
+            MockReply::error(
+                400,
+                "Bad Request",
+                json!({"error": {"code": 400, "message": "invalid tool history"}}),
+            ),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        // Request 3 sent the second edit; request 4 restores the first edit
+        // (which the API accepted in request 2) plus turn 2's items and a note.
+        let edited = requests[2].body["messages"].as_array().unwrap();
+        assert_eq!(edited[1]["content"], "edit two");
+        let retried = requests[3].body["messages"].as_array().unwrap();
+        assert_eq!(retried[0]["role"], "system");
+        assert_eq!(retried[1]["content"], "edit one");
+        assert_eq!(retried[2]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(retried[3]["tool_call_id"], "call-1");
+        assert_eq!(
+            retried[4]["content"],
+            "[harness] loaded your edited transcript.json (2 -> 1 items)."
+        );
+        assert!(
+            retried[5]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[harness] turn 1 | context"),
+            "{retried:?}"
+        );
+        assert_eq!(retried[6]["tool_calls"][0]["id"], "call-2");
+        assert_eq!(retried[7]["tool_call_id"], "call-2");
+        assert_eq!(
+            retried[8]["content"],
+            "[harness] your edited transcript was rejected by the API (HTTP 400: invalid tool history); the previous transcript was restored."
+        );
+        assert_eq!(retried.len(), 9);
+        assert!(
+            retried
+                .iter()
+                .all(|message| message["content"] != "edit two")
+        );
+        assert!(
+            retried
+                .iter()
+                .all(|message| message["content"] != "fix the thing")
+        );
+    }
+
+    #[tokio::test]
     async fn rejected_transcript_edit_is_retried_only_once() {
         let command = r#"printf '%s' '[{"role":"user","content":"short context"}]' > .git/minion/transcript.json"#;
         let rejection = json!({"error": {"code": 400, "message": "invalid tool history"}});
@@ -2340,6 +2646,49 @@ mod tests {
         let disk = message_texts(&read_transcript(tmp.path()));
         assert_eq!(disk[0], "fix the thing");
         assert!(disk[3].contains("the previous transcript was restored."));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_cannot_point_transcript_at_a_host_file() {
+        let command = "ln -sf /etc/hostname .git/minion/transcript.json";
+        let mock = MockModel::start(vec![
+            MockReply::ok(transcript_edit_command(command)),
+            MockReply::ok(text_reply("done")),
+        ])
+        .await;
+        let cfg = host_config(&mock.url);
+        let sandbox = host_sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let reply = run_attempt(
+            tmp.path(),
+            &cfg,
+            &sandbox,
+            "test-key",
+            "fix the thing",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "done");
+        let requests = mock.requests();
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        // The original task is still there; the symlink edit was refused with a
+        // note instead of reading /etc/hostname into the transcript.
+        assert_eq!(messages[1]["content"], "fix the thing");
+        let note = messages[4]["content"].as_str().unwrap();
+        assert!(
+            note.contains("could not be loaded (not a regular file)"),
+            "{note}"
+        );
+        let path = tmp.path().join(TRANSCRIPT_RELATIVE_PATH);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            metadata.file_type().is_file(),
+            "the transcript must be a regular file after saving"
+        );
     }
 
     #[tokio::test]
