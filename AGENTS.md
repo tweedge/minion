@@ -35,10 +35,15 @@ there is nothing to do.
 - **goodbar audits this repository.** `.github/workflows/goodbar.yml` runs the
   audit on every pull request and fails below grade B; `goodbar verify` fails
   when the committed `goodbar.audit.json` drifts.
-- **The agent never gets the GitHub token.** The host clones and pushes; the
-  sandbox only sees the environment variable names listed in `agent.env`.
+- **The container sandbox never gets the GitHub token.** The host clones and
+  pushes; the container backend only sees the environment variable names
+  listed in `agent.env`, with the token variable filtered out. The `host` and
+  `custom` backends inherit the host environment, so use them only with an
+  agent you trust.
 
 ## After changing the repository layout or gates
 
-Run `goodbar audit . --write` and commit the updated `goodbar.audit.json`, so
-the committed audit stays a true record of what the tool reports.
+Run `goodbar audit . --online --write` and commit the updated
+`goodbar.audit.json`, so the committed audit stays a true record of what the
+tool reports. The audit record includes live branch-protection data, so run it
+online from a checkout with a GitHub remote.

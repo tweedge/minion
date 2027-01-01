@@ -13,6 +13,9 @@ set -eu
 VERSION="${MINION_VERSION:-v0.1.0}"
 BIN_DIR="${MINION_BIN_DIR:-$HOME/.local/bin}"
 REPO="${MINION_REPO:-tweedge/minion}"
+# Override only for local testing (for example a file:// directory holding a
+# built release: the archive named below, SHA256SUMS, and the binary archive).
+BASE_URL="${MINION_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) TARGET=x86_64-unknown-linux-musl ;;
@@ -23,16 +26,20 @@ case "$(uname -s)-$(uname -m)" in
     ;;
 esac
 
-base="https://github.com/${REPO}/releases/download/${VERSION}"
+# Release archives are named minion-<target>.tar.gz and SHA256SUMS lists them
+# with a leading ./ (the release workflow runs sha256sum ./*). The archive is
+# saved under exactly that name so `sha256sum -c` from the same directory finds
+# it.
+archive="minion-${TARGET}.tar.gz"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-curl -fsSL -o "$tmp/minion.tar.gz" "${base}/minion-${TARGET}.tar.gz"
-curl -fsSL -o "$tmp/SHA256SUMS" "${base}/SHA256SUMS"
+curl -fsSL -o "$tmp/${archive}" "${BASE_URL}/${archive}"
+curl -fsSL -o "$tmp/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
 # A missing checksum must fail the install, not pass it silently.
 line="$(grep "minion-${TARGET}.tar.gz\$" "$tmp/SHA256SUMS")" || {
-  echo "no checksum for minion-${TARGET}.tar.gz in ${VERSION}" >&2
+  echo "no checksum for ${archive} in ${VERSION}" >&2
   exit 1
 }
 if command -v sha256sum >/dev/null 2>&1; then
@@ -41,7 +48,7 @@ else
   printf '%s\n' "$line" | (cd "$tmp" && shasum -a 256 -c -)
 fi
 
-tar -xzf "$tmp/minion.tar.gz" -C "$tmp" minion-maintainer
+tar -xzf "$tmp/${archive}" -C "$tmp" minion-maintainer
 mkdir -p "$BIN_DIR"
 install -m 0755 "$tmp/minion-maintainer" "$BIN_DIR/minion-maintainer"
 echo "installed ${BIN_DIR}/minion-maintainer (${VERSION})"

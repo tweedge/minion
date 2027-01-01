@@ -13,6 +13,7 @@
 # release automation, and the installer.
 /.github/               @tweedge
 /scripts/               @tweedge
+/systemd/               @tweedge
 /deny.toml              @tweedge
 /rust-toolchain.toml    @tweedge
 /Cargo.toml             @tweedge

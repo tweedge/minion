@@ -1,5 +1,3 @@
-<!-- Copy to .github/pull_request_template.md -->
-
 ## What changed and why
 
 <!-- One paragraph. If this is an agent-authored change, say so and name the task it was given. -->
