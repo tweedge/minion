@@ -70,7 +70,7 @@ The state directory holds `state.json` (written on the first recorded outcome) a
 - Merge requests include the expected head commit SHA, so a branch that moved after it was inspected is not merged.
 - The agent never pushes and history rewrites are rejected: a new commit must have the original head as an ancestor. Pushes are never forced (`git push` without `--force` or `--force-with-lease`).
 - Branch protection is respected; there is no approval, review, or protection bypass.
-- The GitHub token is passed to git through environment-derived config rather than command-line arguments, is never passed into the container sandbox, and is not forwarded through `agent.env` even if its name is listed. It is used for API calls and for host-side clone/push only.
+- The GitHub token is passed to git through environment-derived config rather than command-line arguments, is never passed into the container sandbox, and is not forwarded through `agent.env` even if its name is listed. It is used for API calls and for host-side clone/push only. The `host` and `custom` sandboxes inherit the host environment, so they are only for trusted agents or wrappers that isolate the environment themselves.
 - Only authors in `trusted_authors` are considered, and `auto_merge.authors` narrows merge eligibility further. Everyone else is skipped with no action.
 - The `host` sandbox runs the agent with your full user privileges and environment; use `container` or `custom` for untrusted agents.
 

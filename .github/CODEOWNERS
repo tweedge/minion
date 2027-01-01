@@ -1,0 +1,26 @@
+# The point of this file in an agent-assisted repository is not code ownership
+# in the usual sense: it is that changes to the gates and to the oracle cannot
+# be self-approved. With "Require review from Code Owners" enabled in branch
+# protection, an agent cannot weaken a check and merge it in the same PR.
+#
+# CODEOWNERS semantics: the last matching rule wins.
+
+# Default owner for everything (recursive; patterns with a slash only
+# match at that level).
+*                        @tweedge
+
+# The gates themselves: workflows, CI config, lint/security configuration,
+# release automation, and the installer.
+/.github/               @tweedge
+/scripts/               @tweedge
+/systemd/               @tweedge
+/deny.toml              @tweedge
+/rust-toolchain.toml    @tweedge
+/Cargo.toml             @tweedge
+/Cargo.lock             @tweedge
+/goodbar.audit.json     @tweedge
+/AGENTS.md              @tweedge
+
+# The oracle: the source and its tests.
+/src/                   @tweedge
+/tests/                 @tweedge
