@@ -145,6 +145,10 @@ async fn run_one_attempt(
     previous_feedback: Option<&str>,
     timeout: Duration,
 ) -> AttemptOutcome {
+    // Without a model API key no attempt can run; fail before booting a VM.
+    let Some(api_key) = api_key else {
+        return AttemptOutcome::Retry("model API key not configured".to_string());
+    };
     let name = next_sandbox_name();
     let mut session = match sandbox.session(workspace.path(), &name).await {
         Ok(session) => session,
@@ -174,7 +178,7 @@ async fn run_session_attempt(
     cfg: &Config,
     executor: &mut Executor<'_>,
     token: &str,
-    api_key: Option<&str>,
+    api_key: &str,
     instructions: Option<&str>,
     attempt: u32,
     previous_feedback: Option<&str>,
@@ -182,9 +186,6 @@ async fn run_session_attempt(
 ) -> AttemptOutcome {
     let prompt = build_prompt(pr, instructions, attempt, previous_feedback);
 
-    let Some(api_key) = api_key else {
-        return AttemptOutcome::Retry("model API key not configured".to_string());
-    };
     if let Err(err) =
         host_agent::run_attempt(workspace.path(), cfg, executor, api_key, &prompt, timeout).await
     {
@@ -865,8 +866,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires KVM and a microsandbox runtime"]
-    async fn missing_api_key_fails_attempt_without_starting_the_model() {
+    async fn missing_api_key_fails_attempt_without_starting_a_microvm_or_the_model() {
         let fx = Fixture::new();
         let ws = fx.clone().await;
         let mock = MockModel::start(vec![MockReply::ok(text_reply("done"))]).await;
