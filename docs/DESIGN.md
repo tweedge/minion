@@ -6,11 +6,11 @@ Only one agent job runs at a time, so each repository has at most one pull reque
 
 ## Package
 
-- Package and binary name: `minion-maintainer`, version `0.1.0`, edition 2024, `rust-version = "1.85"`.
+- Package and binary name: `minion-maintainer`, version `0.1.0`, edition 2024, `rust-version = "1.93"` (required by `openrouter-rs 0.31.0`).
 - `[lints.rust] unsafe_code = "forbid"`.
 - Dependencies, and nothing else: `anyhow = "1"`, `openrouter-rs = "0.31"`, `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }`, `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }`, `toml = "1"`.
 - TLS: before any HTTP client is built, install the ring crypto provider once with `#[allow(deprecated)] rustls::crypto::ring::default_provider().install_default()`. `reqwest` needs a process-wide provider because of the `rustls-no-provider` feature. `openrouter-rs` enables reqwest's `rustls` feature (aws-lc-rs), so the build also compiles `aws-lc-sys` alongside `ring` (both use cc-rs by default; no cmake needed); both providers end up in the binary, and ring is the installed default.
-- `openrouter-rs 0.31.0` declares `rust-version = "1.93"`. The manifest still says `rust-version = "1.85"`; Cargo only checks that `rust-version` against the active toolchain when resolving, and the pinned toolchain is stable (`rust-toolchain.toml`, currently 1.99), so builds work, but building on Rust 1.85–1.92 would fail in the dependency. Treat the effective MSRV as 1.93 unless the manifest is bumped.
+- `openrouter-rs 0.31.0` requires Rust 1.93, so the manifest's `rust-version` is `"1.93"`; the pinned toolchain is stable (`rust-toolchain.toml`, currently 1.99).
 - Code style: plain functions and data, no traits unless a real cut point emerges, no `unsafe`. Formatting must pass `cargo fmt --all --check`, lints `cargo clippy --all-targets -- -D warnings`, tests `cargo test --all-targets`.
 
 ## CLI
