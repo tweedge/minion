@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use tokio::process::Command;
 
 const CLONE_DEPTH: &str = "50";
@@ -262,13 +263,17 @@ where
     })
 }
 
+/// GitHub's git HTTPS endpoint accepts the token only as HTTP Basic auth
+/// (`x-access-token:<token>`), not as a Bearer token.
 fn apply_https_auth(cmd: &mut Command, url: &str, token: &str) {
     if url.starts_with("https://") && !token.is_empty() {
+        let credentials =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraheader")
             .env(
                 "GIT_CONFIG_VALUE_0",
-                format!("Authorization: Bearer {token}"),
+                format!("Authorization: Basic {credentials}"),
             );
     }
 }
@@ -682,10 +687,11 @@ mod tests {
         let https_envs = envs(&https_cmd);
         assert!(https_envs.contains(&("GIT_CONFIG_COUNT".into(), Some("1".into()))));
         assert!(https_envs.contains(&("GIT_CONFIG_KEY_0".into(), Some("http.extraheader".into()))));
-        assert!(https_envs.contains(&(
-            "GIT_CONFIG_VALUE_0".into(),
-            Some("Authorization: Bearer s3cret".into())
-        )));
+        let header = format!(
+            "Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:s3cret")
+        );
+        assert!(https_envs.contains(&("GIT_CONFIG_VALUE_0".into(), Some(header))));
         // The token is only in the environment, never in argv.
         let args: Vec<_> = https_cmd.as_std().get_args().collect();
         assert!(args.is_empty());
