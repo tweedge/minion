@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
-use minion_maintainer::config::Config;
+use minion_maintainer::config::{AgentMode, Config};
 use minion_maintainer::engine::{Engine, RunSummary};
 use minion_maintainer::github::Github;
 use minion_maintainer::sandbox::Sandbox;
@@ -23,6 +23,7 @@ use tokio::net::tcp::OwnedReadHalf;
 struct RecordedRequest {
     method: String,
     path: String,
+    headers: BTreeMap<String, String>,
     body: String,
 }
 
@@ -235,7 +236,104 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<RecordedR
     Some(RecordedRequest {
         method,
         path,
+        headers,
         body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Mock OpenRouter server: replays scripted chat completion replies in order.
+// ---------------------------------------------------------------------------
+
+struct MockModelServer {
+    url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+impl MockModelServer {
+    async fn start(replies: Vec<(u16, &'static str, Value)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let loop_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = Arc::clone(&loop_requests);
+                let (status, reason, reply) = replies.next().unwrap_or_else(|| {
+                    (
+                        500,
+                        "Internal Server Error",
+                        json!({"error": {"message": "unexpected model request"}}),
+                    )
+                });
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let Some(request) = read_request(&mut reader).await else {
+                        return;
+                    };
+                    requests.lock().unwrap().push(request);
+                    let body = reply.to_string();
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = write_half.write_all(head.as_bytes()).await;
+                    let _ = write_half.write_all(body.as_bytes()).await;
+                    let _ = write_half.shutdown().await;
+                });
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn model_tool_call_reply(id: &str, name: &str, arguments: &str) -> Value {
+    json!({
+        "id": "mock",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })
+}
+
+fn model_text_reply(content: &str) -> Value {
+    json!({
+        "id": "mock",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23}
     })
 }
 
@@ -351,7 +449,11 @@ struct ConfigSpec {
     repositories: Vec<String>,
     auto_merge: bool,
     agent: bool,
+    agent_mode: &'static str,
     agent_command: Vec<String>,
+    agent_model: Option<&'static str>,
+    agent_api_url: Option<String>,
+    verify_command: Vec<String>,
     max_attempts: u32,
 }
 
@@ -362,11 +464,15 @@ impl Default for ConfigSpec {
             repositories: strings(&["owner/repo"]),
             auto_merge: false,
             agent: false,
+            agent_mode: "external",
             agent_command: strings(&[
                 "sh",
                 "-c",
                 "echo fixed >> file.txt && git add -A && git commit -qm fix",
             ]),
+            agent_model: None,
+            agent_api_url: None,
+            verify_command: Vec::new(),
             max_attempts: 2,
         }
     }
@@ -376,6 +482,17 @@ fn load_config(dir: &Path, api_url: &str, git_base_url: &str, spec: &ConfigSpec)
     let owners = serde_json::to_string(&spec.owners).unwrap();
     let repositories = serde_json::to_string(&spec.repositories).unwrap();
     let command = serde_json::to_string(&spec.agent_command).unwrap();
+    let mut agent_extra = String::new();
+    if let Some(model) = spec.agent_model {
+        agent_extra.push_str(&format!("model = \"{model}\"\n"));
+    }
+    if let Some(model_api_url) = &spec.agent_api_url {
+        agent_extra.push_str(&format!("api_url = \"{model_api_url}\"\n"));
+    }
+    if !spec.verify_command.is_empty() {
+        let verify = serde_json::to_string(&spec.verify_command).unwrap();
+        agent_extra.push_str(&format!("verify_command = {verify}\n"));
+    }
     let text = format!(
         r#"poll_interval_secs = 60
 state_dir = "state"
@@ -393,16 +510,18 @@ merge_method = "squash"
 
 [agent]
 enabled = {agent}
+mode = "{agent_mode}"
 command = {command}
 max_attempts = {max_attempts}
 timeout_secs = 30
-
+{agent_extra}
 [sandbox]
 backend = "custom"
 command = ["sh", "-c", "exec \"$@\"", "wrap"]
 "#,
         auto_merge = spec.auto_merge,
         agent = spec.agent,
+        agent_mode = spec.agent_mode,
         max_attempts = spec.max_attempts,
     );
     let path = dir.join("config.toml");
@@ -415,7 +534,16 @@ fn build_engine(cfg: Config, dry_run: bool) -> Engine {
     let state = StateStore::open(&state_dir).unwrap();
     let sandbox = Sandbox::new(&cfg.sandbox, &cfg.agent.env).unwrap();
     let gh = Github::new(&cfg.github.api_url, "test-token".to_string()).unwrap();
-    Engine::new(cfg, gh, state, sandbox, "test-token".to_string(), dry_run)
+    let model_api_key = (cfg.agent.mode == AgentMode::Host).then(|| "test-model-key".to_string());
+    Engine::new(
+        cfg,
+        gh,
+        state,
+        sandbox,
+        "test-token".to_string(),
+        model_api_key,
+        dry_run,
+    )
 }
 
 struct Fixture {
@@ -1334,4 +1462,121 @@ async fn sweep_failure_does_not_abort_the_pass() {
         }
     );
     assert_eq!(fx.status_record("owner/repo#5").status, PrStatus::Merged);
+}
+
+// Host-mode agent end to end: the model calls bash to edit and commit, the
+// host executes it in the sandbox, verifies, pushes, and records success.
+#[tokio::test]
+async fn host_agent_fixes_failed_pr_end_to_end() {
+    let fx = Fixture::new().await;
+    let model = MockModelServer::start(vec![
+        (
+            200,
+            "OK",
+            model_tool_call_reply(
+                "call-1",
+                "bash",
+                r#"{"command":"echo fixed >> file.txt && git add -A && git commit -qm fix"}"#,
+            ),
+        ),
+        (200, "OK", model_text_reply("done")),
+    ])
+    .await;
+    fx.mock.set_prs(
+        "owner/repo",
+        vec![pr_node(
+            7,
+            BRANCH,
+            &fx.git.head_oid,
+            "UNSTABLE",
+            &[failed_check("test")],
+        )],
+    );
+    let spec = ConfigSpec {
+        agent: true,
+        agent_mode: "host",
+        agent_model: Some("test/model"),
+        agent_api_url: Some(model.url.clone()),
+        verify_command: strings(&["sh", "-c", "grep -q fixed file.txt"]),
+        ..ConfigSpec::default()
+    };
+    let mut engine = fx.engine(&spec, false);
+
+    let summary = engine.run_once().await.unwrap();
+
+    assert_eq!(
+        summary,
+        RunSummary {
+            repos: 1,
+            prs: 1,
+            agent_succeeded: 1,
+            ..RunSummary::default()
+        }
+    );
+    let record = fx.status_record("owner/repo#7");
+    assert_eq!(record.status, PrStatus::AgentSucceeded);
+    assert_ne!(record.head_oid, fx.git.head_oid);
+    assert_eq!(record.attempts, 1);
+    assert_eq!(record.last_error, None);
+    assert_eq!(fx.git.bare_head(), record.head_oid);
+    assert!(fx.git.bare_file("file.txt").contains("fixed"));
+    assert_eq!(fx.work_dir_entries(), 0, "workspace must be cleaned up");
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "one tool-call turn and one final reply");
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/chat/completions");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer test-model-key")
+    );
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["model"], "test/model");
+    assert_eq!(body["tools"][0]["function"]["name"], "bash");
+    assert_eq!(body["parallel_tool_calls"], false);
+}
+
+// A host-mode model failure is retried with feedback and then escalated.
+#[tokio::test]
+async fn host_agent_model_error_escalates_after_max_attempts() {
+    let fx = Fixture::new().await;
+    let error_reply = json!({"error": {"code": 400, "message": "bad request"}});
+    let model = MockModelServer::start(vec![
+        (400, "Bad Request", error_reply.clone()),
+        (400, "Bad Request", error_reply),
+    ])
+    .await;
+    fx.mock.set_prs(
+        "owner/repo",
+        vec![pr_node(
+            7,
+            BRANCH,
+            &fx.git.head_oid,
+            "UNSTABLE",
+            &[failed_check("test")],
+        )],
+    );
+    let spec = ConfigSpec {
+        agent: true,
+        agent_mode: "host",
+        agent_model: Some("test/model"),
+        agent_api_url: Some(model.url.clone()),
+        max_attempts: 2,
+        ..ConfigSpec::default()
+    };
+    let mut engine = fx.engine(&spec, false);
+
+    let summary = engine.run_once().await.unwrap();
+
+    assert_eq!(summary.escalated, 1, "summary: {summary:?}");
+    let record = fx.status_record("owner/repo#7");
+    assert_eq!(record.status, PrStatus::Escalated);
+    assert_eq!(record.attempts, 2);
+    let last_error = record.last_error.unwrap_or_default();
+    assert!(last_error.contains("host agent failed"), "{last_error}");
+    assert!(last_error.contains("model request failed"), "{last_error}");
+    assert!(last_error.contains("Attempt 2 failed"), "{last_error}");
+    assert_eq!(model.requests().len(), 2, "one request per attempt");
+    assert_eq!(fx.git.bare_head(), fx.git.head_oid);
+    assert_eq!(fx.work_dir_entries(), 0);
 }

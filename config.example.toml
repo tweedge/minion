@@ -75,12 +75,21 @@ enabled = false
 # trusted non-fork pull request with no pending checks (default: "ci_failed").
 trigger = "ci_failed"
 
-# Agent argv. A "{prompt}" token is replaced with the prompt; if no token
-# equals "{prompt}", the prompt is sent on the agent's stdin.
+# Agent mode: "external" runs `command` as a user-supplied agent CLI inside the
+# sandbox (the default); "host" runs minion's built-in loop, where minion calls
+# the model itself and executes the model's bash tool calls in the sandbox
+# (default: "external").
+mode = "external"
+
+# Agent argv for mode = "external". A "{prompt}" token is replaced with the
+# prompt; if no token equals "{prompt}", the prompt is sent on the agent's stdin.
+# Ignored in host mode.
 command = ["opencode", "run", "--auto", "{prompt}"]
 
-# Host environment variables forwarded into the sandbox by name only. The
-# GitHub token is never forwarded, even if its name is listed here.
+# Host environment variables forwarded into the container sandbox by name only.
+# The GitHub token is never forwarded, even if its name is listed here, and in
+# host mode the model API key variable is excluded too. Does not affect what
+# the host agent's bash tool calls can see in the host/custom backends.
 env = ["ANTHROPIC_API_KEY"]
 
 # Inline extra instructions for the agent. Do not set together with
@@ -102,6 +111,29 @@ timeout_secs = 1800
 # for the attempt to count. Empty skips verification (default: []).
 # Example: verify_command = ["cargo", "test", "--locked"]
 verify_command = []
+
+# --- Host agent settings (used only when mode = "host") ---
+
+# Model identifier sent to the OpenRouter API. Required when enabled in host
+# mode, e.g. "anthropic/claude-sonnet-4" or "deepseek/deepseek-chat".
+# model = ""
+
+# Name of the environment variable holding the OpenRouter API key (default:
+# OPENROUTER_API_KEY). Required on startup when enabled in host mode (except
+# for --dry-run); the key stays in minion on the host and is never passed into
+# the container sandbox.
+# api_key_env = "OPENROUTER_API_KEY"
+
+# OpenRouter-compatible API base URL (default: https://openrouter.ai/api/v1).
+# Requests go to `<api_url>/chat/completions`.
+# api_url = "https://openrouter.ai/api/v1"
+
+# Maximum model turns per agent attempt (default: 60).
+# max_turns = 60
+
+# Default seconds before a bash tool call is killed when the model does not
+# pass timeout_s (default: 120).
+# bash_timeout_secs = 120
 
 [sandbox]
 # Where the agent and verification commands run (default: "host"):

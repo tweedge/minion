@@ -10,6 +10,10 @@ const DEFAULT_API_URL: &str = "https://api.github.com";
 const DEFAULT_GIT_BASE_URL: &str = "https://github.com";
 const DEFAULT_MAX_ATTEMPTS: u32 = 2;
 const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+const DEFAULT_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
+const DEFAULT_HOST_API_URL: &str = "https://openrouter.ai/api/v1";
+const DEFAULT_MAX_TURNS: u32 = 60;
+const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -111,6 +115,7 @@ impl MergeMethod {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub enabled: bool,
+    pub mode: AgentMode,
     pub trigger: AgentTrigger,
     pub command: Vec<String>,
     pub env: Vec<String>,
@@ -119,12 +124,18 @@ pub struct AgentConfig {
     pub max_attempts: u32,
     pub timeout_secs: u64,
     pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub api_key_env: String,
+    pub api_url: String,
+    pub max_turns: u32,
+    pub bash_timeout_secs: u64,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: AgentMode::External,
             trigger: AgentTrigger::CiFailed,
             command: default_agent_command(),
             env: Vec::new(),
@@ -133,6 +144,11 @@ impl Default for AgentConfig {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             verify_command: Vec::new(),
+            model: None,
+            api_key_env: DEFAULT_API_KEY_ENV.to_string(),
+            api_url: DEFAULT_HOST_API_URL.to_string(),
+            max_turns: DEFAULT_MAX_TURNS,
+            bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
         }
     }
 }
@@ -142,6 +158,14 @@ fn default_agent_command() -> Vec<String> {
         .into_iter()
         .map(String::from)
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    External,
+    Host,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -210,12 +234,29 @@ impl Config {
             );
         }
 
-        if self.agent.enabled {
+        if self.agent.enabled && self.agent.mode == AgentMode::External {
             ensure!(
                 !self.agent.command.is_empty(),
                 "agent.command must not be empty when agent.enabled is true"
             );
         }
+        if self.agent.enabled && self.agent.mode == AgentMode::Host {
+            ensure!(
+                self.agent
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty()),
+                "agent.model must not be blank when agent.enabled is true and agent.mode is \"host\""
+            );
+        }
+        ensure!(
+            !self.agent.api_key_env.trim().is_empty(),
+            "agent.api_key_env must not be blank"
+        );
+        ensure!(
+            !self.agent.api_url.trim().is_empty(),
+            "agent.api_url must not be blank"
+        );
         ensure!(
             !(self.agent.instructions.is_some() && self.agent.instructions_file.is_some()),
             "agent.instructions and agent.instructions_file cannot both be set"
@@ -234,6 +275,14 @@ impl Config {
         ensure!(
             self.agent.timeout_secs >= 1,
             "agent.timeout_secs must be at least 1"
+        );
+        ensure!(
+            self.agent.max_turns >= 1,
+            "agent.max_turns must be at least 1"
+        );
+        ensure!(
+            self.agent.bash_timeout_secs >= 1,
+            "agent.bash_timeout_secs must be at least 1"
         );
 
         match self.sandbox.backend {
@@ -405,6 +454,7 @@ mod tests {
         assert_eq!(config.auto_merge.merge_method, MergeMethod::Squash);
 
         assert!(!config.agent.enabled);
+        assert_eq!(config.agent.mode, AgentMode::External);
         assert_eq!(config.agent.trigger, AgentTrigger::CiFailed);
         assert_eq!(
             config.agent.command,
@@ -416,6 +466,11 @@ mod tests {
         assert_eq!(config.agent.max_attempts, 2);
         assert_eq!(config.agent.timeout_secs, 1800);
         assert!(config.agent.verify_command.is_empty());
+        assert_eq!(config.agent.model, None);
+        assert_eq!(config.agent.api_key_env, "OPENROUTER_API_KEY");
+        assert_eq!(config.agent.api_url, "https://openrouter.ai/api/v1");
+        assert_eq!(config.agent.max_turns, 60);
+        assert_eq!(config.agent.bash_timeout_secs, 120);
 
         assert_eq!(config.sandbox.backend, SandboxBackend::Host);
         assert_eq!(config.sandbox.image, None);
@@ -454,6 +509,7 @@ merge_method = "rebase"
 
 [agent]
 enabled = true
+mode = "host"
 trigger = "all"
 command = ["agent", "--go", "{prompt}"]
 env = ["ANTHROPIC_API_KEY", "EXTRA"]
@@ -461,6 +517,11 @@ instructions_file = "agent.md"
 max_attempts = 5
 timeout_secs = 60
 verify_command = ["cargo", "test"]
+model = "test/model"
+api_key_env = "MY_OPENROUTER_KEY"
+api_url = "https://openrouter.example/api/v1"
+max_turns = 12
+bash_timeout_secs = 45
 
 [sandbox]
 backend = "container"
@@ -498,6 +559,7 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.auto_merge.merge_method, MergeMethod::Rebase);
 
         assert!(cfg.agent.enabled);
+        assert_eq!(cfg.agent.mode, AgentMode::Host);
         assert_eq!(cfg.agent.trigger, AgentTrigger::All);
         assert_eq!(cfg.agent.command, strings(&["agent", "--go", "{prompt}"]));
         assert_eq!(cfg.agent.env, strings(&["ANTHROPIC_API_KEY", "EXTRA"]));
@@ -506,6 +568,11 @@ extra_args = ["--network", "none"]
         assert_eq!(cfg.agent.max_attempts, 5);
         assert_eq!(cfg.agent.timeout_secs, 60);
         assert_eq!(cfg.agent.verify_command, strings(&["cargo", "test"]));
+        assert_eq!(cfg.agent.model.as_deref(), Some("test/model"));
+        assert_eq!(cfg.agent.api_key_env, "MY_OPENROUTER_KEY");
+        assert_eq!(cfg.agent.api_url, "https://openrouter.example/api/v1");
+        assert_eq!(cfg.agent.max_turns, 12);
+        assert_eq!(cfg.agent.bash_timeout_secs, 45);
 
         assert_eq!(cfg.sandbox.backend, SandboxBackend::Container);
         assert_eq!(cfg.sandbox.image.as_deref(), Some("ubuntu:24.04"));
@@ -625,6 +692,86 @@ extra_args = ["--network", "none"]
             let err = load_err(&config_text);
             assert!(err.contains("unknown variant"), "value {bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn agent_mode_accepts_only_lowercase_variants() {
+        for (text, expected) in [("external", AgentMode::External), ("host", AgentMode::Host)] {
+            let config_text = format!("{MINIMAL}[agent]\nmode = \"{text}\"\n");
+            assert_eq!(load_ok(&config_text).1.agent.mode, expected);
+        }
+        for bad in ["External", "HOST", "local"] {
+            let config_text = format!("{MINIMAL}[agent]\nmode = \"{bad}\"\n");
+            let err = load_err(&config_text);
+            assert!(err.contains("unknown variant"), "value {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn host_mode_requires_model_and_other_defaults() {
+        let err = load_err(&format!(
+            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\n"
+        ));
+        assert!(err.contains("agent.model"), "{err}");
+
+        let err = load_err(&format!(
+            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"  \"\n"
+        ));
+        assert!(err.contains("agent.model"), "{err}");
+
+        let (_, cfg) = load_ok(&format!(
+            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n"
+        ));
+        assert!(cfg.agent.enabled);
+        assert_eq!(cfg.agent.mode, AgentMode::Host);
+        assert_eq!(cfg.agent.model.as_deref(), Some("test/model"));
+        assert_eq!(cfg.agent.api_key_env, "OPENROUTER_API_KEY");
+        assert_eq!(cfg.agent.api_url, "https://openrouter.ai/api/v1");
+        assert_eq!(cfg.agent.max_turns, 60);
+        assert_eq!(cfg.agent.bash_timeout_secs, 120);
+
+        // Host mode does not require agent.command (even an empty list is fine).
+        let (_, cfg) = load_ok(&format!(
+            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\ncommand = []\n"
+        ));
+        assert!(cfg.agent.command.is_empty());
+
+        // Host mode does not require agent.env, and listing it is harmless.
+        let (_, cfg) = load_ok(&format!(
+            "{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\nenv = [\"EXTRA\"]\n"
+        ));
+        assert_eq!(cfg.agent.env, strings(&["EXTRA"]));
+    }
+
+    #[test]
+    fn host_mode_with_agent_disabled_does_not_require_model() {
+        let (_, cfg) = load_ok(&format!(
+            "{MINIMAL}[agent]\nenabled = false\nmode = \"host\"\n"
+        ));
+        assert_eq!(cfg.agent.mode, AgentMode::Host);
+        assert_eq!(cfg.agent.model, None);
+    }
+
+    #[test]
+    fn host_mode_blank_api_settings_and_zero_bounds_are_rejected() {
+        let base =
+            format!("{MINIMAL}[agent]\nenabled = true\nmode = \"host\"\nmodel = \"test/model\"\n");
+
+        for (line, expected) in [
+            ("api_key_env = \"  \"\n", "agent.api_key_env"),
+            ("api_url = \"\"\n", "agent.api_url"),
+            ("max_turns = 0\n", "agent.max_turns"),
+            ("bash_timeout_secs = 0\n", "agent.bash_timeout_secs"),
+        ] {
+            let err = load_err(&format!("{base}{line}"));
+            assert!(err.contains(expected), "line {line:?}: {err}");
+        }
+
+        // api_key_env/api_url are validated even when the agent is disabled.
+        let err = load_err(&format!("{MINIMAL}[agent]\napi_key_env = \"\"\n"));
+        assert!(err.contains("agent.api_key_env"), "{err}");
+        let err = load_err(&format!("{MINIMAL}[agent]\napi_url = \" \"\n"));
+        assert!(err.contains("agent.api_url"), "{err}");
     }
 
     #[test]
